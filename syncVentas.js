@@ -603,10 +603,17 @@ function coDocumento(coVenta, fechaDocto) {
 // Siesa rechaza con "La caja 003-003-COP no tiene configurada un auxiliar".
 const CAJA_SIESA_POR_CO = { '003': '03' };
 
-// Motivo de inventario para las líneas con valor bruto 0 (obsequios del POS). Con el motivo
-// por defecto ("03") Siesa rechaza el plano con "Movto Inventario: el valor bruto debe ser
-// mayor a 0"; el resto de líneas del documento conserva su motivo.
-const MOTIVO_LINEA_VALOR_CERO = "02";
+// Líneas con valor bruto 0 (obsequios del POS): Siesa rechaza el plano completo con "Movto
+// Inventario: el valor bruto debe ser mayor a 0", aun cambiando el motivo. Por indicación de
+// Siesa (nov-2026) se omiten del CNZ y del CFZ, y se avisa a inventarios para el ajuste manual.
+const esLineaValorCero = (det) => !(Math.abs(Number(det.VALOR_BRUTO)) > 0);
+const lineasValorCero = (items) => (items || []).filter(esLineaValorCero).map(det => ({
+    item: det.id_item,
+    descripcion: String(det.DescItem || '').trim(),
+    cantidad: Math.abs(Number(det.CANTIDAD || det.cant_1) || 0),
+    um: String(det.UNIDAD_MEDIDA || '').trim(),
+    bodega: det.BODEGA || ''
+}));
 
 function cajaSiesa(coDoc) {
     return CAJA_SIESA_POR_CO[coDoc] || coDoc;
@@ -945,18 +952,19 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
             "id_caja": cajaSiesa(coDoc)
         });
 
-        fac.items.forEach((det, index) => {
+        // Las líneas en $0 no se envían (ver esLineaValorCero); quedan en automatizaciones_aplicadas
+        // y en el correo a inventarios desde enviarFacturaASiesa.
+        const itemsEnviar = fac.items.filter(det => {
+            if (!esLineaValorCero(det)) return true;
+            console.warn(`⚠️ [${tipoDoctoSiesa} ${consecDoc}] Línea con valor bruto 0 omitida: ítem ${det.id_item} ${String(det.DescItem || '').trim()}.`);
+            return false;
+        });
+
+        itemsEnviar.forEach((det, index) => {
             const lineaItem = index + 1;
             const cant = absIfCNZ(det.CANTIDAD || det.cant_1);
             const vrBruto = absIfCNZ(det.VALOR_BRUTO);
             const precioUnit = Number(cant) > 0 ? vrBruto / cant : 0;
-
-            // Líneas en $0 (obsequios): se envían con MOTIVO_LINEA_VALOR_CERO en CFZ y CNZ.
-            const esLineaValorCero = !(Number(vrBruto) > 0);
-            if (esLineaValorCero) {
-                console.warn(`⚠️ [${tipoDoctoSiesa} ${consecDoc}] Línea con valor bruto 0 enviada con motivo ${MOTIVO_LINEA_VALOR_CERO}: ítem ${det.id_item} ${String(det.DescItem || '').trim()}.`);
-                conversiones.push(`linea_valor_cero_motivo_${MOTIVO_LINEA_VALOR_CERO}:${det.id_item}`);
-            }
 
             Movimientos.push({
                 "id_co": coDoc,
@@ -965,7 +973,7 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
                 "nro_registro": lineaItem,
                 "BODEGA": det.BODEGA || "MG001",
                 "id_concepto": esSimulacionCNZ ? 502 : ({"1201": 501, "1202": 502}[det.Concepto] || 501),
-                "id_motivo": esLineaValorCero ? MOTIVO_LINEA_VALOR_CERO : "03",
+                "id_motivo": "03",
                 "ind_naturaleza": esSimulacionCNZ ? 1 : 2,
                 "id_co_movto": enc.CoDoc,
                 "UNIDAD_MEDIDA": normalizarUM(det.UNIDAD_MEDIDA),
@@ -1256,6 +1264,8 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
         const automatizaciones = [...conversiones];
         // Se registra aparte de `conversiones` para no disparar el correo de conversiones.
         if (fechaDoctoForzada) automatizaciones.push(`fecha_docto:${fechaDoctoForzada}`);
+        const lineasOmitidas = lineasValorCero(detallesFactura);
+        lineasOmitidas.forEach(l => automatizaciones.push(`linea_valor_cero_omitida:${l.item}`));
         if (alertaCliente) {
             console.warn(`⚠️ [${tipoDoctoSiesa} ${consecutivo}] CO ${meta.co} | Caja ${meta.caja} | Consec ${consecutivo}: cliente con código y NIT distintos en el POS (IdTercero=${alertaCliente.idTercero}, NitTercero=${alertaCliente.nitTercero}). Se envía a Siesa con el NIT.`);
             automatizaciones.push(`cliente_id_nit_distinto:id=${alertaCliente.idTercero},nit=${alertaCliente.nitTercero}`);
@@ -1325,6 +1335,17 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
                         fecha: meta.fecha_factura,
                         neto: meta.neto,
                     }).catch(err => console.error(`⚠️ Error en notificación de conversión: ${err.message}`));
+                }
+                // Un solo aviso por factura: en el CFZ, que es la salida real de inventario.
+                if (lineasOmitidas.length > 0 && tipoDoctoSiesa === 'CFZ') {
+                    notifier.sendLineasValorCeroNotification({
+                        tipo: tipoDoctoSiesa,
+                        consecutivo,
+                        co: meta.co,
+                        caja: meta.caja,
+                        fecha: meta.fecha_factura,
+                        lineas: lineasOmitidas,
+                    }).catch(err => console.error(`⚠️ Error en notificación de líneas en $0: ${err.message}`));
                 }
                 return await registrar({ consecutivo, tipo: tipoDoctoSiesa, ok: true, mensaje: (responseSiesa.data.mensaje || 'OK') + sufijo });
             } catch (error) {

@@ -674,9 +674,98 @@ async function sendTransformacionNegativosNotification(resultado, deps = {}) {
     }
 }
 
+// ──────────────────────────────────────────────────────────
+// Notificación de LÍNEAS EN $0 omitidas (obsequios del POS)
+// Siesa no acepta movimientos de inventario con valor bruto 0, así que esas líneas no se
+// envían y el inventario en Siesa no las descuenta. Va a los mismos destinatarios del CPE
+// (inventarios) para que hagan el ajuste manual.
+// ──────────────────────────────────────────────────────────
+async function sendLineasValorCeroNotification({ tipo, consecutivo, co, caja, fecha, lineas }) {
+    const emails = getNotifyCpeEmails();
+    if (emails.length === 0) {
+        console.log('📧 NOTIFY_CPE_EMAILS no configurado — se omite notificación de líneas en $0.');
+        return;
+    }
+    if (!lineas || lineas.length === 0) return;
+
+    const filas = lineas.map((l, i) => `
+        <tr${i % 2 === 0 ? '' : ' style="background: #f9f9f9;"'}>
+            <td style="padding: 6px 8px;">${escapeHtml(l.item) || '—'}</td>
+            <td style="padding: 6px 8px;">${escapeHtml(l.descripcion) || '—'}</td>
+            <td style="padding: 6px 8px; text-align: center;">${escapeHtml(l.bodega) || '—'}</td>
+            <td style="padding: 6px 8px; text-align: right;">${Number(l.cantidad || 0).toLocaleString('es-CO')}</td>
+            <td style="padding: 6px 8px; text-align: center;">${escapeHtml(l.um) || '—'}</td>
+        </tr>
+    `).join('');
+
+    const html = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: Arial, sans-serif; background: #f5f5f5; padding: 20px;">
+  <div style="max-width: 650px; margin: 0 auto; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);">
+    <div style="background: #b45309; color: white; padding: 20px; text-align: center;">
+      <h2 style="margin: 0;">📦 Líneas en $0 omitidas</h2>
+      <p style="margin: 5px 0 0; opacity: 0.9;">Productos entregados a precio 0 que no se descontaron del inventario en Siesa</p>
+    </div>
+    <div style="padding: 20px;">
+      <table style="width: 100%; border-collapse: collapse;">
+        <tr>
+          <td style="padding: 8px; font-weight: bold; color: #555; width: 120px;">Factura</td>
+          <td style="padding: 8px;">${escapeHtml(tipo || 'CFZ')} <strong>${escapeHtml(consecutivo)}</strong></td>
+        </tr>
+        <tr style="background: #f9f9f9;">
+          <td style="padding: 8px; font-weight: bold; color: #555;">Caja / CO</td>
+          <td style="padding: 8px;">${escapeHtml(caja) || '—'} · ${escapeHtml(co) || '—'}</td>
+        </tr>
+        <tr>
+          <td style="padding: 8px; font-weight: bold; color: #555;">Fecha</td>
+          <td style="padding: 8px;">${escapeHtml(fecha) || '(sin fecha)'}</td>
+        </tr>
+      </table>
+
+      <h3 style="margin: 20px 0 10px; color: #333;">Líneas omitidas</h3>
+      <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+        <thead>
+          <tr style="background: #ecf0f1;">
+            <th style="padding: 8px; text-align: left;">Ítem</th>
+            <th style="padding: 8px; text-align: left;">Descripción</th>
+            <th style="padding: 8px; text-align: center;">Bodega</th>
+            <th style="padding: 8px; text-align: right;">Cantidad</th>
+            <th style="padding: 8px; text-align: center;">UM</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${filas}
+        </tbody>
+      </table>
+
+      <p style="margin-top: 16px; font-size: 13px; color: #555;">
+        La factura se registró en Siesa sin estas líneas porque Siesa no acepta movimientos de inventario con valor 0.
+        Las unidades salieron físicamente de la tienda: se requiere ajuste manual de inventario.
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    try {
+        const info = await transporter.sendMail({
+            from: SMTP_FROM,
+            to: emails.join(', '),
+            subject: `📦 [SiesaPOS] Líneas en $0 omitidas en ${tipo || 'factura'} ${consecutivo} (${lineas.length} ítem(s))`,
+            html,
+        });
+        console.log(`📧 Notificación de líneas en $0 enviada a ${emails.join(', ')}: ${info.messageId}`);
+    } catch (err) {
+        console.error(`⚠️ Error enviando notificación de líneas en $0: ${err.message}`);
+    }
+}
+
 module.exports = {
     sendErrorNotification,
     sendCpeNotification,
+    sendLineasValorCeroNotification,
     sendConversionNotification,
     sendClienteInconsistenteNotification,
     sendSilentMiddayNotification,
