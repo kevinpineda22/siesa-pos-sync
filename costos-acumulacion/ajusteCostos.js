@@ -6,7 +6,9 @@
  *
  * Qué hace, una vez al día:
  *   1. Lee `merkahorro_consultas_diarias_costo` → ítems vendidos hoy que necesitan ajuste:
- *        · TipoItem = "Kit"   → se ajusta la CANTIDAD VENDIDA del día (suma de las líneas)
+ *        · TipoItem = "Kit"   → se consulta su CantidadDisponible en la bodega
+ *          (`merkahorro_consulta_inventario`). SOLO si está en NEGATIVO se ajusta esa
+ *          cantidad negativa (queda en 0). Si está en 0 o positivo, no se toca.
  *        · CostoPromInst = 0  → se ajusta 1 UNIDAD para fijarle el costo. Si Siesa rechaza
  *          por "Item sin cantidad disponible", se reintenta con el FALTANTE que él reporta.
  *   2. Lee `merkahorro_costo_promedio_dev` → busca el costo del ítem en otra instalación.
@@ -16,8 +18,8 @@
  *
  * Idempotencia:
  *   · Ítems con costo 0 → NATURAL: al quedar con costo > 0 dejan de aparecer en la query.
- *   · Kits → NO es idempotente (aparecen siempre). Correr dos veces el mismo día duplicaría
- *     la cantidad ajustada. Por eso el job debe ejecutarse UNA sola vez al día.
+ *   · Kits → NATURAL: tras el ajuste el disponible queda en 0, así que una segunda corrida
+ *     ya no lo ve en negativo y no ajusta nada.
  * ============================================================================
  */
 const axios = require('axios');
@@ -31,6 +33,7 @@ const CONNEKTA_DOMAIN = 'servicios.siesacloud.com'; // la lectura del POS siempr
 
 const URL_ITEMS = `https://${CONNEKTA_DOMAIN}/api/connekta/v3/ejecutarconsulta?idCompania=${CIA}&descripcion=merkahorro_consultas_diarias_costo`;
 const URL_COSTOS = `https://${CONNEKTA_DOMAIN}/api/connekta/v3/ejecutarconsulta?idCompania=${CIA}&descripcion=merkahorro_costo_promedio_dev`;
+const URL_INVENTARIO = `https://${CONNEKTA_DOMAIN}/api/connekta/v3/ejecutarconsulta?idCompania=${CIA}&descripcion=merkahorro_consulta_inventario`;
 const URL_SIESA = `https://${SIESA_DOMAIN}/api/siesa/v3.1/conectoresimportar?idCompania=${CIA}&idSistema=1&idDocumento=253797&nombreDocumento=AJUSTE_INVENTARIO_DEV_ACUMULACION`;
 
 const COSTO_FALLBACK = 1;   // ítem sin costo en ninguna instalación
@@ -145,9 +148,10 @@ function clasificar(filas, fechaObjetivo) {
 
     const ajustes = [];
     porClave.forEach((a) => {
-        // Kit → la cantidad vendida del día. Resto → 1 unidad para fijarle el costo.
-        a.cantidad = a.esKit ? a.cantidadVendida : 1;
-        a.motivo = a.esKit ? 'KIT (cantidad vendida)' : 'COSTO 0 (1 unidad)';
+        // Kit → la cantidad la define el inventario (ver aplicarInventarioKits).
+        // Resto → 1 unidad para fijarle el costo.
+        a.cantidad = a.esKit ? null : 1;
+        a.motivo = a.esKit ? 'KIT (pendiente de inventario)' : 'COSTO 0 (1 unidad)';
 
         // Sin unidad de negocio (tipo_inv_serv no mapeado en el CASE de la query) se usa la
         // 001 por defecto. Igual se marca para que quede visible en el log: conviene agregar
@@ -160,7 +164,7 @@ function clasificar(filas, fechaObjetivo) {
             descartes.push({ ...a, razon: `id_item de ${a.item.length} caracteres (el campo admite ${LARGO_MAX_ITEM})` });
             return;
         }
-        if (a.cantidad <= 0) {
+        if (!a.esKit && a.cantidad <= 0) {
             descartes.push({ ...a, razon: `cantidad a ajustar = ${a.cantidad} (devoluciones que anulan la venta)` });
             return;
         }
@@ -168,6 +172,64 @@ function clasificar(filas, fechaObjetivo) {
     });
 
     return { ajustes, descartes };
+}
+
+// ── Paso 1b: Kits → solo se ajustan si su disponible está en NEGATIVO ─────────
+// El ítem se compara sin ceros a la izquierda (el inventario y la venta no siempre lo
+// formatean igual) y la bodega tal cual (trim).
+const claveInventario = (item, bodega) => `${txt(item).replace(/^0+/, '')}|${txt(bodega)}`;
+
+// item|bodega -> lista de CantidadDisponible (una por fila). NO se suman: si el query
+// repitiera filas (por lote o por un join) la suma duplicaría el negativo y se ajustaría de más.
+function mapaDeInventario(filas) {
+    const mapa = new Map();
+    filas.forEach((f) => {
+        const item = f.iditem || f.IdItem || f.id_item;
+        const bodega = f.idbodega || f.IdBodega;
+        if (!txt(item) || !txt(bodega)) return;
+        const disponible = f.CantidadDisponible !== undefined ? f.CantidadDisponible : f.Cantidad;
+        const clave = claveInventario(item, bodega);
+        if (!mapa.has(clave)) mapa.set(clave, []);
+        // Redondeo a 4 decimales (precisión de Siesa) para no ajustar residuos tipo -0.00001.
+        mapa.get(clave).push(Math.round(num(disponible) * 10000) / 10000);
+    });
+    return mapa;
+}
+
+// Reparte los Kits según su disponible:
+//   · negativo      → se ajusta |disponible| (lo deja en 0)
+//   · 0 o positivo  → no se ajusta (sinNegativo)
+//   · sin registro  → descarte (no se adivina la cantidad)
+//   · varias filas con valores distintos → descarte (ambiguo, no se adivina)
+// Los ítems que no son Kit pasan sin cambios.
+function aplicarInventarioKits(ajustes, inventario) {
+    const resultado = { ajustes: [], sinNegativo: [], descartes: [] };
+    ajustes.forEach((a) => {
+        if (!a.esKit) {
+            resultado.ajustes.push(a);
+            return;
+        }
+        const valores = inventario.get(claveInventario(a.item, a.bodega));
+        if (!valores) {
+            resultado.descartes.push({ ...a, razon: 'Kit sin registro de inventario en esa bodega (merkahorro_consulta_inventario)' });
+            return;
+        }
+        const distintos = [...new Set(valores)];
+        if (distintos.length > 1) {
+            resultado.descartes.push({ ...a, razon: `Kit con ${valores.length} filas de inventario y disponibles distintos (${distintos.join(', ')}): ambiguo, no se ajusta` });
+            return;
+        }
+        const disponible = distintos[0];
+        a.disponible = disponible;
+        if (disponible >= 0) {
+            resultado.sinNegativo.push(a);
+            return;
+        }
+        a.cantidad = Math.abs(disponible);
+        a.motivo = `KIT (disponible ${disponible} → 0)`;
+        resultado.ajustes.push(a);
+    });
+    return resultado;
 }
 
 // ── Paso 2: costo del ítem tomado de otra instalación ───────────────────────
@@ -356,11 +418,50 @@ async function ajustarCostos(opciones = {}) {
         console.warn('   Si el POS ya cerró el día, hay que correr el job más temprano.');
     }
 
-    const { ajustes, descartes } = clasificar(filasItems, fechaObjetivo);
+    const clasificados = clasificar(filasItems, fechaObjetivo);
+    let ajustes = clasificados.ajustes;
+    const descartes = clasificados.descartes;
+
+    // 1b. Kits: solo se ajustan si el disponible de la bodega está en negativo.
+    // Si el inventario no se puede leer, los Kits se descartan (no se adivina) y el job
+    // termina en rojo, pero los ítems con costo 0 se ajustan igual: las tablas vivas del
+    // POS se vacían al cierre y mañana ya no se podrían recuperar.
+    let errorInventario = null;
+    if (ajustes.some((a) => a.esKit)) {
+        console.log('\n📦 Consultando inventario disponible de los Kits...');
+        let inventario = null;
+        try {
+            inventario = mapaDeInventario(await consultarPaginado(URL_INVENTARIO, 'Inventario'));
+        } catch (error) {
+            errorInventario = error.message;
+            console.error(`❌ No se pudo leer el inventario: ${errorInventario}. Los Kits NO se ajustan hoy.`);
+        }
+        if (inventario) {
+            const totalKits = ajustes.filter((a) => a.esKit).length;
+            const kits = aplicarInventarioKits(ajustes, inventario);
+            const sinRegistro = kits.descartes.filter((d) => d.razon.startsWith('Kit sin registro')).length;
+            if (sinRegistro > 0 && sinRegistro === totalKits) {
+                console.warn(`⚠️ NINGUNO de los ${totalKits} Kit(s) apareció en el inventario. Probable diferencia de formato`);
+                console.warn('   de ítem/bodega entre merkahorro_consultas_diarias_costo y merkahorro_consulta_inventario.');
+            }
+            ajustes = kits.ajustes;
+            descartes.push(...kits.descartes);
+            if (kits.sinNegativo.length > 0) {
+                console.log(`ℹ️ ${kits.sinNegativo.length} Kit(s) sin negativo, no se ajustan:`);
+                kits.sinNegativo.forEach((k) => console.log(`   · Item ${k.item} | Bodega ${k.bodega} | disponible=${k.disponible}`));
+            }
+        } else {
+            ajustes.filter((a) => a.esKit).forEach((a) => {
+                descartes.push({ ...a, razon: 'no se pudo leer el inventario para validar el negativo' });
+            });
+            ajustes = ajustes.filter((a) => !a.esKit);
+        }
+    }
+
     if (ajustes.length === 0) {
         console.log(`ℹ️ No hay ajustes para ${fechaObjetivo}.`);
         if (descartes.length > 0) listarDescartes(descartes);
-        return { total: 0, ok: 0, fail: 0, ajustes: 0, descartes: descartes.length };
+        return { total: 0, ok: 0, fail: 0, ajustes: 0, descartes: descartes.length, errorInventario };
     }
 
     // 2. Costos por instalación.
@@ -395,7 +496,7 @@ async function ajustarCostos(opciones = {}) {
     if (dryRun) {
         console.log('\n🧪 DRY-RUN — payload del primer documento:');
         console.log(JSON.stringify(documentos[0].payload, null, 2));
-        return { total: 0, ok: 0, fail: 0, ajustes: ajustes.length, descartes: descartes.length, dryRun: true };
+        return { total: 0, ok: 0, fail: 0, ajustes: ajustes.length, descartes: descartes.length, dryRun: true, errorInventario };
     }
 
     // 4. Envío a Siesa.
@@ -420,7 +521,7 @@ async function ajustarCostos(opciones = {}) {
     console.log(`Ajustes=${ajustes.length} | Documentos=${documentos.length} | ✅ OK=${ok} | ❌ Fallidos=${fail} | Descartados=${descartes.length}`);
     console.log('==========================================\n');
 
-    return { total: documentos.length, ok, fail, ajustes: ajustes.length, descartes: descartes.length, errores };
+    return { total: documentos.length, ok, fail, ajustes: ajustes.length, descartes: descartes.length, errores, errorInventario };
 }
 
-module.exports = { ajustarCostos };
+module.exports = { ajustarCostos, mapaDeInventario, aplicarInventarioKits };

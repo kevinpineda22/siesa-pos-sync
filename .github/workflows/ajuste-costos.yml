@@ -3,9 +3,10 @@ name: Ajuste de Costos / Acumulacion (diario 9:13pm)
 # Proyecto INDEPENDIENTE del sincronizador de ventas: vive en costos-acumulacion/ y no
 # comparte codigo con syncVentas.js ni sync011Gen.js.
 #
-# Toma los items vendidos hoy con costo 0 (ajusta 1 unidad) y los Kits (ajusta la cantidad
-# vendida), les asigna el costo hallado en otra instalacion (o $1 si no hay) y los envia a
-# Siesa con el conector 253797 (AJUSTE_INVENTARIO_DEV_ACUMULACION).
+# Toma los items vendidos hoy con costo 0 (ajusta 1 unidad) y los Kits cuyo disponible en la
+# bodega esta en negativo (ajusta ese negativo para dejarlo en 0), les asigna el costo hallado
+# en otra instalacion (o $1 si no hay) y los envia a Siesa con el conector 253797
+# (AJUSTE_INVENTARIO_DEV_ACUMULACION).
 
 on:
   schedule:
@@ -39,8 +40,8 @@ on:
         options: ['PROD', 'QA']
         default: 'PROD'
 
-# ⚠️ CRITICO: este job NO debe solaparse ni correr dos veces el mismo dia.
-# Los Kits no son idempotentes: un segundo ajuste duplicaria la cantidad.
+# Este job no debe solaparse: dos corridas simultaneas leerian el mismo negativo de un Kit
+# antes de que la otra lo ajuste. En corridas sucesivas no hay riesgo: el Kit ya queda en 0.
 concurrency:
   group: ajuste-costos
   cancel-in-progress: false

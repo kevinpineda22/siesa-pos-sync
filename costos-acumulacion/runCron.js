@@ -3,7 +3,8 @@
  *
  * Corre una sola vez al día (GitHub Actions, 9:13pm COT) directamente en el runner.
  *
- * ⚠️ Debe ejecutarse UNA sola vez al día: los Kits no son idempotentes (ver ajusteCostos.js).
+ * Los Kits solo se ajustan si su disponible está en negativo, así que una segunda corrida
+ * no duplica nada (ver ajusteCostos.js).
  *
  * Variables de entorno:
  *   - CONNI_KEY, CONNI_TOKEN, CIA           (credenciales / compañía)
@@ -22,7 +23,7 @@ const { ajustarCostos } = require('./ajusteCostos');
 
         if (res.dryRun) {
             console.log(`\n🏁 DRY-RUN finalizado. Ajustes detectados=${res.ajustes} | Descartados=${res.descartes}`);
-            process.exit(0);
+            process.exit(res.errorInventario ? 1 : 0);
         }
 
         console.log(`\n🏁 Job finalizado. Ajustes=${res.ajustes} | Documentos=${res.total} | OK=${res.ok} | FALLO=${res.fail} | Descartados=${res.descartes}`);
@@ -30,6 +31,10 @@ const { ajustarCostos } = require('./ajusteCostos');
         if (res.fail > 0) {
             console.error(`❌ ${res.fail} documento(s) rechazados por Siesa -> el job queda en ROJO.`);
             (res.errores || []).forEach((e) => console.error(`   [Bodega ${e.bodega}] ${e.detalle}`));
+            process.exit(1);
+        }
+        if (res.errorInventario) {
+            console.error(`❌ No se pudo leer el inventario (${res.errorInventario}): los Kits no se ajustaron -> el job queda en ROJO.`);
             process.exit(1);
         }
         if (res.descartes > 0) {
