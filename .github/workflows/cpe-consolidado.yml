@@ -1,0 +1,64 @@
+name: Consolidado ajustes de inventario CPE (6:15 a.m.)
+
+# Sends ONE email a day with every automatic inventory adjustment (CPE) the sync injected
+# during the previous jornada: [yesterday 06:00, today 06:00) Bogota time. The 06:00 cut keeps
+# the nightly sync inside its day even when it runs past midnight.
+# The per-invoice CPE email is off (notifier.sendCpeNotification); set NOTIFY_CPE_INMEDIATO=true
+# to turn it back on. Read-only: it reads Supabase and sends SMTP, never writes to Siesa.
+
+on:
+  schedule:
+    # 11:15 UTC = 6:15 a.m. Bogota (UTC-5). The jornada still ends at 06:00; the 15-minute margin
+    # lets in-flight Supabase writes stamped just before 06:00 land before the read. GitHub cron
+    # can be delayed further; the window depends on the jornada date, not on the run time, so a
+    # delay does not lose or repeat data.
+    - cron: '15 11 * * *'
+  workflow_dispatch:
+    inputs:
+      fecha:
+        description: 'Jornada YYYY-MM-DD to send (empty = the last closed one, i.e. yesterday).'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Show the summary without sending the email.'
+        required: false
+        type: choice
+        options: ['false', 'true']
+        default: 'false'
+
+concurrency:
+  group: cpe-consolidado
+  cancel-in-progress: false
+
+jobs:
+  consolidado:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Send consolidated CPE email
+        run: node scripts/runCpeConsolidado.js
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_SECURE: ${{ secrets.SMTP_SECURE }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          NOTIFY_CPE_EMAILS: ${{ secrets.NOTIFY_CPE_EMAILS }}
+          NOTIFY_EMAILS: ${{ secrets.NOTIFY_EMAILS }}
+          CPE_CONSOLIDADO_FECHA: ${{ github.event.inputs.fecha || '' }}
+          CPE_CONSOLIDADO_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}

@@ -123,13 +123,27 @@ async function registrarResultado(resultado, meta = {}) {
         errorInfo.resumen = resultado.motivo;
     }
     
-    // Primero, obtener el registro actual (para incrementar intentos)
-    const { data: existente } = await supabase
-        .from('sps_facturas')
-        .select('intentos, automatizaciones_aplicadas, cpe_items')
-        .eq('id', id)
-        .single();
-        
+    // Primero, obtener el registro actual (para incrementar intentos y acumular cpe_items).
+    // maybeSingle: "no existe" llega como data=null SIN error, así que todo error es real.
+    // Antes se ignoraba: un fallo transitorio se leía como "factura nueva" y el upsert
+    // reemplazaba cpe_items con solo lo nuevo, borrando el historial de inyecciones.
+    let existente = null;
+    let lecturaFallida = null;
+    for (let intento = 1; intento <= 3; intento++) {
+        const { data, error: errLectura } = await supabase
+            .from('sps_facturas')
+            .select('intentos, automatizaciones_aplicadas, cpe_items')
+            .eq('id', id)
+            .maybeSingle();
+        if (!errLectura) {
+            existente = data;
+            lecturaFallida = null;
+            break;
+        }
+        lecturaFallida = errLectura.message;
+        if (intento < 3) await new Promise((r) => setTimeout(r, 500 * intento));
+    }
+
     const esSinRecaudo = resultado.mensaje && resultado.mensaje.includes('SIN RECAUDO');
     const estadoCalculado = resultado.estadoOverride || (resultado.ok ? (esSinRecaudo ? 'SIN_RECAUDO' : 'OK') : 'FALLO');
     const payload = {
@@ -163,27 +177,82 @@ async function registrarResultado(resultado, meta = {}) {
     //
     // No se deduplica a propósito: dos inyecciones iguales del mismo ítem son dos movimientos
     // reales en Siesa, no un duplicado del registro.
+    //
+    // Cada ítem nuevo lleva `inyectado_en`: el consolidado diario (cpeConsolidado.js) lo usa
+    // para asignar la inyección a su jornada. Sin esa marca, una factura vieja reprocesada
+    // volvería a listar en el correo de hoy ajustes de días anteriores.
     if (meta.cpeItems && meta.cpeItems.length > 0) {
         const prevCpe = existente ? (existente.cpe_items || []) : [];
-        payload.cpe_items = [...prevCpe, ...meta.cpeItems];
+        const nuevos = meta.cpeItems.map((i) => ({ ...i, inyectado_en: i.inyectado_en || payload.ultima_corrida }));
+        payload.cpe_items = [...prevCpe, ...nuevos];
     }
 
     if (meta.impuestos && meta.impuestos.length > 0) {
         payload.impuestos = meta.impuestos;
     }
 
-    if (!existente) {
+    if (lecturaFallida) {
+        // No se sabe qué había: se guarda igual el ESTADO (es la barrera contra duplicados en
+        // Siesa), pero no se tocan las columnas acumulativas para no borrar su historial.
+        console.error(`❌ No se pudo leer la factura ${id} en Supabase (${lecturaFallida}). Se guarda el estado sin tocar el historial acumulado.`);
+        if (payload.cpe_items) {
+            console.error(`❌ CPE de ${id} NO registrado (no saldrá en el consolidado): ${JSON.stringify(meta.cpeItems)}`);
+        }
+        delete payload.cpe_items;
+        delete payload.automatizaciones_aplicadas;
+        delete payload.intentos;
+    } else if (!existente) {
         payload.primera_corrida = payload.ultima_corrida;
         if (!payload.automatizaciones_aplicadas) payload.automatizaciones_aplicadas = [];
     }
 
-    const { error } = await supabase
-        .from('sps_facturas')
-        .upsert(payload, { onConflict: 'id' });
-        
-    if (error) {
-        console.error(`⚠️ Error guardando factura ${id} en Supabase:`, error.message);
+    let errorGuardado = null;
+    for (let intento = 1; intento <= 3; intento++) {
+        const { error } = await supabase
+            .from('sps_facturas')
+            .upsert(payload, { onConflict: 'id' });
+        errorGuardado = error;
+        if (!error) break;
+        if (intento < 3) await new Promise((r) => setTimeout(r, 500 * intento));
     }
+
+    if (errorGuardado) {
+        console.error(`⚠️ Error guardando factura ${id} en Supabase:`, errorGuardado.message);
+        if (payload.cpe_items) {
+            console.error(`❌ CPE de ${id} NO registrado (no saldrá en el consolidado): ${JSON.stringify(meta.cpeItems)}`);
+        }
+    }
+}
+
+/**
+ * Facturas con ajustes de inventario (cpe_items) cuya última corrida es >= `desde` (ISO).
+ * Toda inyección actualiza ultima_corrida, así que este filtro no pierde ninguna de la ventana;
+ * el corte exacto por `inyectado_en` lo hace cpeConsolidado.extraerAjustes.
+ * Pagina (PostgREST corta en 5000 filas) y FALLA CERRADO: un error lanza excepción para que
+ * el job quede en rojo en vez de mandar un consolidado incompleto.
+ */
+async function obtenerFacturasConCpe(desde) {
+    const TAM_PAGINA = 1000;
+    const facturas = [];
+
+    for (let inicio = 0; ; inicio += TAM_PAGINA) {
+        const { data, error } = await supabase
+            .from('sps_facturas')
+            .select('id, tipo, consec, co, caja, fecha_factura, estado, cpe_items')
+            .gte('ultima_corrida', desde)
+            .not('cpe_items', 'is', null)
+            .order('id', { ascending: true })
+            .range(inicio, inicio + TAM_PAGINA - 1);
+
+        if (error) {
+            throw new Error(`No se pudieron leer los ajustes de inventario desde Supabase (página ${inicio / TAM_PAGINA + 1}): ${error.message}`);
+        }
+        const pagina = data || [];
+        facturas.push(...pagina);
+        if (pagina.length < TAM_PAGINA) break;
+    }
+
+    return facturas;
 }
 
 async function guardarCorrida(resumen) {
@@ -263,6 +332,7 @@ module.exports = {
     supabase,
     obtenerConsecsExitosos,
     registrarResultado,
+    obtenerFacturasConCpe,
     guardarCorrida,
     generarReporteMaestras,
     categorizarError,

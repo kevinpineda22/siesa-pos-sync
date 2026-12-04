@@ -1072,9 +1072,21 @@ Cuando una factura queda en estado `FALLO` después de agotar reintentos.
 - Incluye: documento, CO/Caja, fecha, cliente NIT, neto, detalle del error
 - Disparador: `enviarFacturaASiesa()` cuando se registra un resultado `ok: false`
 
-### 2. Ajuste de inventario CPE (`sendCpeNotification`)
+### 2. Ajuste de inventario CPE — consolidado diario (`sendCpeConsolidadoNotification`)
 
-Cuando se inyecta stock automáticamente por inventario insuficiente.
+Los ajustes CPE se informan en **un solo correo al día**, no uno por factura.
+
+- Workflow: `.github/workflows/cpe-consolidado.yml`, todos los días a las 6:15 a.m. (Bogotá); el margen de 15 min deja terminar escrituras en curso. Script: `scripts/runCpeConsolidado.js`.
+- Jornada D = `[D 06:00, D+1 06:00)` hora Bogotá. El corte a las 06:00 deja el sync nocturno dentro de su día aunque termine pasada la medianoche.
+- Fuente: `sps_facturas.cpe_items`. Cada ítem se guarda con `inyectado_en` (`logger.registrarResultado`). Los ítems guardados antes de este cambio no tienen esa marca y no aparecen.
+- Asunto: `📦 [SiesaPOS] Consolidado ajustes de inventario {fecha} ({N} ajuste(s), {M} factura(s))`. Si no hubo ajustes, igual se envía con "sin ajustes", como confirmación de que el job corrió.
+- Incluye: resumen por CO y detalle (CO, caja, factura, fecha factura, hora del ajuste, ítem, bodega, cantidad, UN, costo, total).
+- Reenvío manual: `Run workflow` con `fecha` (jornada) y `dry_run`.
+- Destinatarios: `NOTIFY_CPE_EMAILS` (o `NOTIFY_EMAILS`). Si falla la lectura o el envío, el job queda en rojo.
+
+#### Correo por factura (`sendCpeNotification`) — apagado
+
+Se mantiene como respaldo. Solo envía si `NOTIFY_CPE_INMEDIATO=true`; en otro caso solo deja una línea en el log.
 
 - Template: azul, tabla de items inyectados + totales
 - Asunto: `📦 [SiesaPOS] Ajuste inventario en {tipo} {consecutivo} ({N} item(s))`

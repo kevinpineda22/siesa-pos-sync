@@ -112,9 +112,16 @@ async function sendErrorNotification({ tipo, consecutivo, mensaje, co, caja, fec
 }
 
 // ──────────────────────────────────────────────────────────
-// Notificación de AJUSTE DE INVENTARIO (CPE)
+// Notificación de AJUSTE DE INVENTARIO (CPE) — una por factura
 // ──────────────────────────────────────────────────────────
+// APAGADA por defecto: los ajustes se informan en UN correo diario consolidado
+// (sendCpeConsolidadoNotification + scripts/runCpeConsolidado.js). Los ítems igual quedan
+// registrados en sps_facturas.cpe_items. NOTIFY_CPE_INMEDIATO=true la vuelve a encender.
 async function sendCpeNotification({ tipo, consecutivo, items, co, caja, fecha }) {
+    if (String(process.env.NOTIFY_CPE_INMEDIATO || '').toLowerCase() !== 'true') {
+        console.log(`📧 CPE de ${tipo || 'factura'} ${consecutivo} va al consolidado diario (sin correo individual).`);
+        return;
+    }
     const emails = getNotifyCpeEmails();
     if (emails.length === 0) {
         console.log('📧 NOTIFY_CPE_EMAILS no configurado — se omite notificación de CPE.');
@@ -215,6 +222,26 @@ async function sendCpeNotification({ tipo, consecutivo, items, co, caja, fecha }
     } catch (err) {
         console.error(`⚠️ Error enviando notificación de CPE: ${err.message}`);
     }
+}
+
+// ──────────────────────────────────────────────────────────
+// CONSOLIDADO DIARIO de ajustes de inventario (CPE)
+// ──────────────────────────────────────────────────────────
+// A diferencia de las demás notificaciones, LANZA si no hay destinatarios o si el envío
+// falla: es el único aviso del día, así que el job tiene que quedar en rojo.
+async function sendCpeConsolidadoNotification({ subject, html }, deps = {}) {
+    const emails = getNotifyCpeEmails();
+    if (emails.length === 0) {
+        throw new Error('NOTIFY_CPE_EMAILS (o NOTIFY_EMAILS) no está configurado: no hay a quién enviar el consolidado.');
+    }
+    const info = await (deps.transport || transporter).sendMail({
+        from: SMTP_FROM,
+        to: emails.join(', '),
+        subject,
+        html,
+    });
+    console.log(`📧 Consolidado de CPE enviado a ${emails.join(', ')}: ${info.messageId}`);
+    return info;
 }
 
 // ──────────────────────────────────────────────────────────
@@ -766,6 +793,7 @@ module.exports = {
     sendErrorNotification,
     sendCpeNotification,
     sendLineasValorCeroNotification,
+    sendCpeConsolidadoNotification,
     sendConversionNotification,
     sendClienteInconsistenteNotification,
     sendSilentMiddayNotification,
