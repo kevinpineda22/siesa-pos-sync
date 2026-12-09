@@ -1098,6 +1098,8 @@ Se mantiene como respaldo. Solo envía si `NOTIFY_CPE_INMEDIATO=true`; en otro c
 
 Cuando un pago DOM se convierte a EFE automáticamente.
 
+> **Desactivado por defecto.** La conversión se sigue aplicando y queda registrada en `automatizaciones_aplicadas`; solo se omite el correo. Para reactivarlo: `NOTIFY_CONVERSION=true`.
+
 - Template: naranja, detalle de conversiones aplicadas
 - Asunto: `🔄 [SiesaPOS] Conversión pago en {tipo} {consecutivo} ({N} conversiones)`
 - Incluye: documento, CO/Caja, fecha, valor, conversiones aplicadas

@@ -247,7 +247,13 @@ async function sendCpeConsolidadoNotification({ subject, html }, deps = {}) {
 // ──────────────────────────────────────────────────────────
 // Notificación de CONVERSIÓN de medio de pago (DOM→EFE)
 // ──────────────────────────────────────────────────────────
+// Disabled by default: the DOM->EFE conversion itself still happens and is tracked in
+// sps_facturas.automatizaciones_aplicadas. NOTIFY_CONVERSION=true turns the email back on.
 async function sendConversionNotification({ tipo, consecutivo, conversiones, co, caja, fecha, neto }) {
+    if (String(process.env.NOTIFY_CONVERSION || '').toLowerCase() !== 'true') {
+        console.log(`📧 Conversión de pago en ${tipo || 'factura'} ${consecutivo} sin correo (NOTIFY_CONVERSION desactivado).`);
+        return;
+    }
     const emails = getNotifyErrorEmails();
     if (emails.length === 0) {
         console.log('📧 NOTIFY_ERROR_EMAILS no configurado — se omite notificación de conversión.');
