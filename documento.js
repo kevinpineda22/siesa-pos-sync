@@ -2,9 +2,26 @@
 // incluidos los internos. En el POS a veces se digita con espacios (ej. "CR555 662") y Siesa
 // los elimina al responder ("CR555662"), así que sin normalizar no coinciden la factura, el
 // tercero creado en Siesa y la búsqueda en la maestra POS.
+// Manual corrections for client documents that were captured wrong in the POS and cannot be
+// fixed at the source. Key: the bad document (already without spaces); value: the document
+// sent to Siesa instead. Applied everywhere the document is normalized, so the invoice
+// (syncVentas) and the third party created from the POS client (syncPOS) stay consistent.
+// Add an entry only with an explicit business decision; each one is logged when applied.
+const CORRECCIONES_DOCUMENTO = {
+    // CO 001 / Z01 / invoice 29516 (2026-12-11): ID number with a product barcode appended.
+    // Store manager confirmed truncating to the first 10 digits (2026-12-14).
+    '10882644167509546652139': '1088264416',
+};
+
 function normalizarDocumento(valor) {
     if (valor === null || valor === undefined) return valor;
-    return String(valor).replace(/\s+/g, '');
+    const limpio = String(valor).replace(/\s+/g, '');
+    const corregido = CORRECCIONES_DOCUMENTO[limpio];
+    if (corregido !== undefined) {
+        console.warn(`⚠️ Documento ${limpio} corregido a ${corregido} (CORRECCIONES_DOCUMENTO).`);
+        return corregido;
+    }
+    return limpio;
 }
 
 // Pesos oficiales de la DIAN para el dígito de verificación, desde el dígito más a la derecha.

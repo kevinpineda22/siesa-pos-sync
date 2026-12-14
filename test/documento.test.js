@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { calcularDV, compararIdNitCliente } = require('../documento');
+const { calcularDV, compararIdNitCliente, normalizarDocumento } = require('../documento');
 
 test('calcularDV calcula el dígito de verificación DIAN', () => {
     assert.strictEqual(calcularDV('900745137'), 2);
@@ -43,4 +43,12 @@ test('compararIdNitCliente: ignora espacios', () => {
 
 test('compararIdNitCliente: dígito agregado incorrecto no coincide', () => {
     assert.strictEqual(compararIdNitCliente('9007451375', '900745137').coincide, false);
+});
+
+test('normalizarDocumento quita espacios y aplica correcciones manuales', () => {
+    assert.strictEqual(normalizarDocumento(' CR555 662 '), 'CR555662');
+    assert.strictEqual(normalizarDocumento('10882644167509546652139'), '1088264416');
+    assert.strictEqual(normalizarDocumento('1088 2644167509546652139'), '1088264416');
+    assert.strictEqual(normalizarDocumento('1088264416'), '1088264416');
+    assert.strictEqual(normalizarDocumento(null), null);
 });
