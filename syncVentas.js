@@ -1,6 +1,7 @@
 const axios = require('axios');
 const { syncPOS } = require('./syncPOS');
 const { normalizarDocumento, compararIdNitCliente } = require('./documento');
+const { fechaParaReintento } = require('./fechaSistema');
 const logger = require('./logger');
 const notifier = require('./notifier');
 const { TIPOS_DOCUMENTO, normalizarTipos, validarFechaDocto, exigirDocumentos } = require('./opcionesReproceso');
@@ -909,7 +910,10 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
     }
 
     // Genera el payload completo para UNA SOLA factura (devuelve objeto listo para POST a Siesa).
-    const generarPayloadDocumento = (fac, enc, tipoDocumentoSimulado, co = '', caja = '', conversiones = []) => {
+    // fechaSistema: date used when Siesa demands the system date (see fechaSistema.js); it takes
+    // precedence over the manual reprocess date for this one document.
+    const generarPayloadDocumento = (fac, enc, tipoDocumentoSimulado, co = '', caja = '', conversiones = [], fechaSistema = null) => {
+        const fechaForzada = fechaSistema || fechaDoctoForzada;
         // Arrays LOCALES a esta factura - cada factura genera su propio payload independiente.
         const Docto_ventas_comercial = [];
         const Movimientos = [];
@@ -924,7 +928,7 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
         const consecDoc = enc.CONSEC_DOCTO;
         // Fecha contable del documento: la original del POS o la forzada por el reproceso manual.
         // Decide también el CO (ver coDocumento), porque ambos dependen de la fecha del documento.
-        const fechaDocumento = fechaDoctoForzada || enc.FECHA_DOCTO;
+        const fechaDocumento = fechaForzada || enc.FECHA_DOCTO;
         const coDoc = coDocumento(enc.CoDoc, fechaDocumento);
 
         const absIfCNZ = (val) => {
@@ -1191,7 +1195,7 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
                 "REFERENCIA": "1",
                 "COD_SEGURIDAD": 1,
                 "NRO_AUTORIZACION": "1",
-                "FECHA_VCTO": fechaDoctoForzada ? formatDate(fechaDoctoForzada) : (enc.FECHA ? formatDate(enc.FECHA) : formatDate(new Date().toISOString()))
+                "FECHA_VCTO": fechaForzada ? formatDate(fechaForzada) : (enc.FECHA ? formatDate(enc.FECHA) : formatDate(new Date().toISOString()))
             });
         }
         Object.values(cajaConsolidada).filter(p => esSimulacionCNZ ? Math.abs(p.neto) > 0 : p.neto > 0).forEach(pago => {
@@ -1212,7 +1216,7 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
                 "REFERENCIA": "1",
                 "COD_SEGURIDAD": pago.COD_SEGURIDAD || 1,
                 "NRO_AUTORIZACION": pago.NRO_AUTORIZACION || "1",
-                "FECHA_VCTO": fechaDoctoForzada ? formatDate(fechaDoctoForzada) : formatDate(pago.FECHA_VCTO)
+                "FECHA_VCTO": fechaForzada ? formatDate(fechaForzada) : formatDate(pago.FECHA_VCTO)
             });
         });
 
@@ -1230,8 +1234,8 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
         // que rompió los consec 4184 y 4177 el 2026-09-02.
         if (ajusteEfeExtra !== null && ajusteEfeExtra > 0 && posCaja > 0) {
             const plantillaEfe = cajaConsolidada["EFE"];
-            const fechaVcto = fechaDoctoForzada
-                ? formatDate(fechaDoctoForzada)
+            const fechaVcto = fechaForzada
+                ? formatDate(fechaForzada)
                 : (plantillaEfe ? formatDate(plantillaEfe.FECHA_VCTO) : formatDate(enc.FECHA));
             Caja.push({
                 "ID_CO": coDoc,
@@ -1260,7 +1264,8 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
     };
 
     // Función que envía 1 factura a Siesa con reintento automático ante cliente/inventario faltante.
-    const enviarFacturaASiesa = async (consecutivo, payload, detallesFactura, tipoDoctoSiesa, meta, conversiones = [], alertaCliente = null) => {
+    // regenerar(fecha): rebuilds this document's payload with another date (system-date retry).
+    const enviarFacturaASiesa = async (consecutivo, payload, detallesFactura, tipoDoctoSiesa, meta, conversiones = [], alertaCliente = null, regenerar = null) => {
         const automatizaciones = [...conversiones];
         // Se registra aparte de `conversiones` para no disparar el correo de conversiones.
         if (fechaDoctoForzada) automatizaciones.push(`fecha_docto:${fechaDoctoForzada}`);
@@ -1315,6 +1320,8 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
         let clientesSincronizados = false;
         let fallosInyeccion = 0; // fallos CONSECUTIVOS del ajuste de inventario
         let cxcConvergido = false; // ya se aplicó UNA vez el ajuste de redondeo cartera↔CxC
+        let fechaEfectiva = fechaDoctoForzada; // date sent to Siesa (changes on a system-date retry)
+        let fechaSistemaAplicada = false;
         for (let ronda = 0; ronda <= MAX_RONDAS; ronda++) {
             try {
                 const responseSiesa = await axios.post(URL_SIESA_POST, payload, {
@@ -1371,6 +1378,24 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
                 if (esDeadlock) {
                     console.log(`🔁 [${tipoDoctoSiesa} ${consecutivo}] Deadlock en Siesa — pausa y reintento (ronda ${ronda + 1}/${MAX_RONDAS + 1})...`);
                     await new Promise(r => setTimeout(r, 2000));
+                    continue;
+                }
+
+                // The run crossed midnight: Siesa only accepts today's date. Resend once with it,
+                // only for yesterday's invoices (rule in fechaSistema.js). The payload is rebuilt,
+                // so any earlier in-loop payload tweak (cartera/CxC) must be allowed to run again.
+                // A date chosen by the operator in a manual reprocess is never overridden.
+                const fechaSistema = !fechaSistemaAplicada && regenerar && !fechaDoctoForzada
+                    ? fechaParaReintento(errores, meta.fecha_factura)
+                    : null;
+                if (fechaSistema) {
+                    console.log(`📅 [${tipoDoctoSiesa} ${consecutivo}] Siesa exige la fecha del sistema: reenviando con ${fechaSistema} (fecha POS ${meta.fecha_factura}).`);
+                    payload = regenerar(fechaSistema);
+                    fechaEfectiva = fechaSistema;
+                    fechaSistemaAplicada = true;
+                    cxcConvergido = false;
+                    automatizaciones.push(`fecha_docto_sistema:${fechaSistema}`);
+                    ronda--; // happens at most once; it must not eat a round of the other automations
                     continue;
                 }
 
@@ -1469,7 +1494,7 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
                     automatizaciones.push(`ajuste_inventario:${consecutivo}`);
                     try {
                         const consecAjuste = parseInt(Date.now().toString().slice(-7));
-                        const itemsInyectados = await ajustarInventario(errores, detallesFactura, consecAjuste, fechaDoctoForzada) || [];
+                        const itemsInyectados = await ajustarInventario(errores, detallesFactura, consecAjuste, fechaEfectiva) || [];
                         if (itemsInyectados.length > 0) {
                             meta.cpeItems = [...(meta.cpeItems || []), ...itemsInyectados];
                             // Notificar ajuste de inventario
@@ -1572,7 +1597,8 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
                     BASE_GRAVABLE: String(Math.round(baseGravable))
                 };
             });
-            tareas.push({ consecutivo, payload, detalles: fac.items, tipo: tipoDocto, meta, conversiones, alertaCliente });
+            const regenerar = (fecha) => generarPayloadDocumento(fac, enc, 'CNZ', co, caja, [], fecha);
+            tareas.push({ consecutivo, payload, detalles: fac.items, tipo: tipoDocto, meta, conversiones, alertaCliente, regenerar });
         } else if (pasoActual === 3) {
             const tipoDoc = 'CFZ';
             const keyCFZ = `${tipoDoc}:${co}:${caja}:${consecutivo}`;
@@ -1601,7 +1627,8 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
                     BASE_GRAVABLE: String(Math.round(baseGravable))
                 };
             });
-            tareas.push({ consecutivo, payload, detalles: fac.items, tipo: tipoDoc, meta, conversiones, alertaCliente });
+            const regenerar = (fecha) => generarPayloadDocumento(fac, enc, 'CFZ', co, caja, [], fecha);
+            tareas.push({ consecutivo, payload, detalles: fac.items, tipo: tipoDoc, meta, conversiones, alertaCliente, regenerar });
         }
     });
 
@@ -1624,7 +1651,7 @@ async function ejecutarPaso(pasoActual, consecsOverride = null, filtros = {}) {
     for (let i = 0; i < tareas.length; i += CONCURRENCIA) {
         const lote = tareas.slice(i, i + CONCURRENCIA);
         const resLote = await Promise.allSettled(
-            lote.map(t => enviarFacturaASiesa(t.consecutivo, t.payload, t.detalles, t.tipo, t.meta, t.conversiones, t.alertaCliente))
+            lote.map(t => enviarFacturaASiesa(t.consecutivo, t.payload, t.detalles, t.tipo, t.meta, t.conversiones, t.alertaCliente, t.regenerar))
         );
         for (let idx = 0; idx < resLote.length; idx++) {
             const r = resLote[idx];
