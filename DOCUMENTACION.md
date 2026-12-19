@@ -1528,7 +1528,7 @@ El fork usa su **propio** switch `ENTORNO_SIESA_011` (default `QA`), distinto de
 | Variable | Default | Descripción |
 |----------|---------|-------------|
 | `ENTORNO_SIESA_011` | `QA` (código) / `PROD` (cron) | Entorno de ESCRITURA de este flujo. Default `QA` en el código (seguro para correr local); el cron del workflow lo setea a `PROD` |
-| `GEN_COS` | `011,012` | COs genéricos a procesar, separados por coma (en el workflow: variable de repo `vars.GEN_COS`) |
+| `GEN_COS` | `012,011` | COs genéricos a procesar en ese orden (Machado primero), separados por coma (en el workflow: variable de repo `vars.GEN_COS`) |
 | `MUESTRA_PORCENTAJE_011` | `10` | Porcentaje del muestreo (aplica a **todos** los COs) |
 | `MUESTRA_FECHA_011` | hoy Bogotá | Fecha a procesar (YYYY-MM-DD), para todos los COs. **Solo sirve para días que sigan en la tabla viva** (el día en curso) |
 | `MUESTRA_SOLO_CNZ` | `false` | Corta en CNZ (no envía CFZ) |

@@ -1,7 +1,7 @@
 name: Sync 011/012 Genericos -> Siesa (diario 10:45pm)
 
 # Flujo de clientes genericos (222222222222) por CO: 011 (caja Z01) y 012 (cajas Z01 y Z02).
-# Los COs salen de GEN_COS (default 011,012) y corren en secuencia.
+# Los COs salen de GEN_COS (default 012,011: Machado primero) y corren en secuencia.
 # Toma las genericas del dia, muestrea el 10% (determinista distribuido) y las procesa
 # con la mecanica CNZ->CFZ (igual que el flujo normal). NO toca el flujo normal ni las
 # estadisticas. Corre DENTRO del runner de GitHub Actions (node directo), no via Vercel.
@@ -102,8 +102,8 @@ jobs:
       - name: Ejecutar sincronizacion genericos (011, 012)
         run: node scripts/runSync011GenCron.js
         env:
-          # COs genericos a procesar (separados por coma). Default: 011,012.
-          GEN_COS: ${{ vars.GEN_COS || '011,012' }}
+          # COs genericos a procesar (separados por coma, en orden). Default: 012,011 (Machado primero).
+          GEN_COS: ${{ vars.GEN_COS || '012,011' }}
           # --- Credenciales / conexion (GitHub Secrets) ---
           CONNI_KEY: ${{ secrets.CONNI_KEY }}
           CONNI_TOKEN: ${{ secrets.CONNI_TOKEN }}

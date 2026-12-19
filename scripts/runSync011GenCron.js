@@ -2,7 +2,7 @@
  * runSync011GenCron.js
  *
  * Punto de entrada del job diario del FLUJO GENÉRICOS por CO (GitHub Actions, 10:45pm COT).
- * Por cada CO de GEN_COS (default "011,012") toma las facturas GENÉRICAS (222222222222) del día
+ * Por cada CO de GEN_COS (default "012,011", Machado primero) toma las facturas GENÉRICAS (222222222222) del día
  * (011 → caja Z01; 012 → cajas Z01 y Z02), muestrea el 10% (determinista distribuido) y las
  * procesa con la mecánica CNZ→CFZ (misma que el flujo normal). NO toca estadísticas ni el flujo
  * normal. Los COs corren en SECUENCIA; un fallo en uno no impide correr el siguiente.
@@ -18,7 +18,7 @@
  * Configuración (variables de entorno / GitHub Secrets):
  *   - CONNI_KEY, CONNI_TOKEN, SUPABASE_URL, SUPABASE_SERVICE_KEY, CIA, ENTORNO_SIESA_011,
  *     CONCURRENCIA, PAGINACION_CONCURRENCIA, MAX_RONDAS_AJUSTE.
- *   - GEN_COS (opcional, default "011,012"): COs genéricos a procesar, separados por coma.
+ *   - GEN_COS (opcional, default "012,011"): COs genéricos a procesar, separados por coma.
  *   - MUESTRA_PORCENTAJE_011 (opcional, default 10). Aplica a TODOS los COs.
  *   - MUESTRA_FECHA_011 (opcional, YYYY-MM-DD, para reprocesar un día puntual). Aplica a TODOS los COs.
  *   - MUESTRA_SOLO_CNZ (opcional, "true" para cortar en CNZ en pruebas).
@@ -40,7 +40,7 @@ const CAT_NO_CRITICAS = new Set([
 ]);
 
 (async () => {
-    let cos = (process.env.GEN_COS || '011,012').split(',').map(s => s.trim()).filter(Boolean);
+    let cos = (process.env.GEN_COS || '012,011').split(',').map(s => s.trim()).filter(Boolean);
 
     // Reproceso manual (workflow_dispatch): con DOCUMENTOS_GEN solo corren los COs presentes en la
     // lista (CO-CAJA-CONSEC). Sin él, el job es el cron normal (muestreo 10% de la fuente viva).
