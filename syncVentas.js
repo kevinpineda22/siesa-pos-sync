@@ -2,6 +2,7 @@ const axios = require('axios');
 const { syncPOS } = require('./syncPOS');
 const { normalizarDocumento, compararIdNitCliente } = require('./documento');
 const { fechaParaReintento } = require('./fechaSistema');
+const { gruposDeCOs } = require('./ordenCOs');
 const logger = require('./logger');
 const notifier = require('./notifier');
 const { TIPOS_DOCUMENTO, normalizarTipos, validarFechaDocto, exigirDocumentos } = require('./opcionesReproceso');
@@ -1868,17 +1869,33 @@ module.exports = { syncVentas: async (opciones = {}) => {
     if (opciones.soloCNZ === true && !soloCNZ) {
         console.log(`ℹ️ soloCNZ ignorado: solo aplica para CO 011 (recibido: "${coFilter || '(vacío)'}").`);
     }
-    if (ejecutarCNZ) {
-        resCNZ = (await ejecutarPaso(1, consecsOverride, filtrosCOCaja)) || []; // CNZ - Notas crédito
-    } else {
-        console.log('ℹ️ Tipo CNZ no seleccionado: se omite el paso CNZ.');
+    // Machado (CO 012) first: in a full run (`todas`, the automatic job) its whole CNZ + CFZ
+    // cycle runs before the other COs (see ordenCOs.js). Runs by documents or consecs ignore the
+    // CO filter, and runs with a limit must keep a single cap, so those stay in one group.
+    const modoPuntual = usarDocumentos
+        || (Array.isArray(consecsOverride) && consecsOverride.length > 0)
+        || (process.env.CONSEC_ESPECIFICOS || '').trim().length > 0;
+    const grupos = (filtrosCOCaja.todas === true && !modoPuntual)
+        ? gruposDeCOs(parseFilterParam(filtrosCOCaja.co, 'CO_FILTER', '001'))
+        : [null];
+    if (grupos.length > 1) {
+        console.log(`🏁 Orden por CO: primero ${grupos[0].join(', ')} (CNZ + CFZ), luego ${grupos[1].join(', ')}.`);
     }
-    if (ejecutarCFZ && !soloCNZ) {
-        resCFZ = (await ejecutarPaso(3, consecsOverride, filtrosCOCaja)) || []; // CFZ - Facturas de venta
-    } else if (!ejecutarCFZ) {
-        console.log('ℹ️ Tipo CFZ no seleccionado: se omite el paso CFZ.');
-    } else {
-        console.log("🧪 Modo SOLO CNZ activado — se omite el paso CFZ.");
+    for (const grupo of grupos) {
+        const filtrosGrupo = grupo ? { ...filtrosCOCaja, co: grupo.join(',') } : filtrosCOCaja;
+        if (grupo && grupos.length > 1) console.log(`\n🏬 CO(s) ${grupo.join(', ')}`);
+        if (ejecutarCNZ) {
+            resCNZ.push(...((await ejecutarPaso(1, consecsOverride, filtrosGrupo)) || [])); // CNZ - Notas crédito
+        } else {
+            console.log('ℹ️ Tipo CNZ no seleccionado: se omite el paso CNZ.');
+        }
+        if (ejecutarCFZ && !soloCNZ) {
+            resCFZ.push(...((await ejecutarPaso(3, consecsOverride, filtrosGrupo)) || [])); // CFZ - Facturas de venta
+        } else if (!ejecutarCFZ) {
+            console.log('ℹ️ Tipo CFZ no seleccionado: se omite el paso CFZ.');
+        } else {
+            console.log("🧪 Modo SOLO CNZ activado — se omite el paso CFZ.");
+        }
     }
 
     // Orden del resumen = orden de ejecución (CNZ primero, luego CFZ) en ambos entornos.
