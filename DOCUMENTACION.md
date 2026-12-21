@@ -41,6 +41,7 @@ Backend Node.js + Frontend React que sincroniza ventas de un sistema POS hacia e
 25. [Flujo 011 Genéricos (muestreo diario 9pm)](#25-flujo-011-genéricos-muestreo-diario-9pm)
 26. [Flujo Transformación Tocino → Chicharrón (diario 10pm)](#26-flujo-transformación-tocino--chicharrón-diario-10pm)
 28. [Reproceso manual desde tablas acumuladas](#28-reproceso-manual-desde-tablas-acumuladas)
+29. [Flujo Transformación Fruver Plátano Negativo (15:40 y 22:00)](#29-flujo-transformación-fruver-plátano-negativo-1540-y-2200)
 
 ---
 
@@ -2064,6 +2065,68 @@ El flujo normal excluye al cliente genérico `222222222222` y el CO 012 no está
 - El `entorno` por defecto del workflow es `QA`; el endpoint siempre envía `entorno: 'PROD'`.
 
 **API.** `POST /api/reprocesar-acumulado` acepta `flujo` (`normal` por defecto | `genericos`). Con `genericos`: los documentos deben ser CO 011 o 012; `fuente` (`acumulado` por defecto, `vivo` para las de hoy) se valida y se despacha `sync-011-gen.yml` (variable `GITHUB_WORKFLOW_GENERICOS`, default `sync-011-gen.yml`) con `{ fuente, documentos, tipos, fecha_docto, entorno: 'PROD' }`. La verificación 409 y `GET /api/reprocesar-acumulado/estado?flujo=genericos` consultan el workflow del flujo pedido. El flujo `normal` no cambia (las facturas de hoy siguen por `/api/sync-ventas`).
+
+---
+
+## 29. Flujo Transformación Fruver Plátano Negativo (15:40 y 22:00)
+
+**Qué hace.** En cada tienda (CO + bodega) donde el inventario disponible de **PLATANO MADURO EXTRA KILO (0188703)** está en negativo, registra en Siesa:
+
+- **CEI** (entrada, clase 61, concepto 601, motivo 06) de MADURO por `abs(disponible)`, con `COSTO_PROMEDIO_UNITARIO` = costo promedio unitario del **PLATANO VERDE EXTRA KILO (0179773)** de la **misma** tienda.
+- **CSA** (salida, clase 62, concepto 602, motivo 10) de VERDE por la misma cantidad (el conector exige costo en todos los movimientos: se envía el costo del verde).
+
+Se transforma el negativo **completo**, aunque el verde quede negativo (no hay tope por disponibilidad del verde). Si el verde no tiene fila o su costo es nulo o `<= 0` en esa tienda, la tienda se **omite** (nunca se entra maduro a costo 0) y queda en el resumen/correo como `VERDE_SIN_FILA` / `VERDE_SIN_COSTO`. También se omite por `UM_DISTINTA`/`UM_FALTANTE` (la UM sale de la fila de inventario) o `INVENTARIO_DUPLICADO`.
+
+**Archivos.** `transformacionFruverPlan.js` (planificador puro), `transformacionFruverEnvio.js` (máquina de estados por documento), `transformacionFruver.js` (orquestador con I/O inyectable), `scripts/runTransformacionFruverCron.js` (entrada del cron), `migrations/011_create_sps_transformaciones_fruver.sql`, `.github/workflows/transformacion-fruver.yml`. Reutiliza del flujo de negativos la lectura paginada de Connekta (`leerInventarioDefault`, query `merkahorro_items_inventario_costo_dev_transformaciones`), el POST (`enviarDefault`) y `mapearInventario`; mismo conector 259946 `TRANSFORMACIONES_CARNES_DEV` y mismos overrides `TRANSF_ID_DOCUMENTO` / `TRANSF_NOMBRE_DOCUMENTO`. **No modifica** `transformacion-carnes.yml` (su `name:` dispara `sync-pos.yml`).
+
+**Reglas de negocio.**
+- Bodega **PV009** excluida (configurable, ver variables).
+- `UNIDAD_NEGOCIO` = `002` (configurable). `FECHA_DOCUMENTO` = fecha de Bogotá de la corrida (hoy). **No** existe la guardia de las 21:30 COT: el flujo corre a las 15:40 con el día en curso. Fechas futuras se rechazan; una fecha pasada solo reanuda documentos pendientes.
+- `NOTA` = `Transformacion fruver platano negativo <fecha> CO <co> BOD <bodega>` (sin tildes, como los demás flujos; tope de 100 caracteres).
+
+**Horario.** Dos crons en `transformacion-fruver.yml`: `40 20 * * *` (15:40 Bogotá) y `0 3 * * *` (22:00 Bogotá), más `workflow_dispatch` (inputs: `fecha`, `dry_run`, `entorno`, `corrida`, `cos`). El cron escribe a Siesa PROD; el dispatch usa `entorno` (default QA).
+
+**Idempotencia (corrida).** Cada ejecución es una *corrida* identificada por un slot (`1540`, `2200` o una etiqueta manual). La llave única es `(entorno, fecha, corrida, co, bodega, tipo_dto)`:
+- Reintentar el **mismo** slot (re-run del workflow) no duplica: las tiendas ya planificadas en esa `(fecha, corrida)` no se vuelven a planificar; solo se reanudan los documentos `PLANNED`/`ERROR` (CEI primero, el CSA solo si el CEI quedó `OK`).
+- El slot de las 22:00 **sí** planifica de nuevo una tienda cuyo maduro volvió a quedar negativo después de la corrida de las 15:40 (la entrada de las 15:40 ya lo llevó a ~0, por eso solo hay nuevo negativo si hubo más movimiento).
+- Si en esa tienda y día hay un documento `SENDING`/`AMBIGUO` de otra corrida, la tienda se omite como `BLOQUEADO_PREVIO` hasta verificarlo en Siesa.
+- Un plan pendiente de otra corrida (CEI en `ERROR`/`PLANNED` sin intentos) se marca `CANCELADO`, porque el inventario se vuelve a leer en cada corrida. Un CSA pendiente cuyo CEI quedó `OK` en otro slot del mismo día **sí** se reenvía; si es de un día previo solo se reporta (`CSA pendiente de día previo`).
+- Slots: solo los **schedule** usan `1540` / `2200` (el workflow los fija desde `github.event.schedule`). Un **dispatch manual** sin input `corrida` usa una etiqueta distinta `M` + HHmm de Bogotá (ej. `M1612`, `TRANSF_FRUVER_MANUAL=true`), de modo que nunca ocupa un slot programado; para reintentar una corrida programada hay que indicar su etiqueta (`1540` o `2200`). Solo al ejecutar el runner fuera del workflow (uso local) y sin `TRANSF_FRUVER_CORRIDA`, el slot se deduce de la hora (antes de las 18:00 = `1540`, después = `2200`).
+- La persistencia del plan es **solo-inserción** (`upsert` con `ignoreDuplicates`): una fila existente nunca se sobrescribe con un plan; solo el envío actualiza estados. Tras guardar el plan se vuelve a leer la tabla para usar el estado real.
+- Un CSA reenviado de un slot anterior (CEI `OK`, CSA `ERROR`/`PLANNED`) se registra en `alertas.reenviosOtraCorrida` y aparece en el correo con corrida de origen, tienda y cantidad.
+
+**Estados del documento.** `PLANNED -> SENDING` (se persiste el payload exacto ANTES del POST) `-> OK | ERROR | AMBIGUO`, más `CANCELADO`. Un `SENDING` huérfano pasa a `AMBIGUO` y nunca se reenvía. A diferencia de negativos **no** hay ajuste automático por "Faltante Inv.": un rechazo definitivo queda `ERROR`, se informa y se reintenta en la siguiente ejecución del mismo slot.
+
+**Color del job.** Rojo (exit 1): documento `AMBIGUO`, tienda desbalanceada (CEI `OK` pero CSA no `OK`: entró maduro sin salir verde), CSA pendiente de día previo, error al guardar, corrida abortada o fallo sistémico (todo lo enviado terminó en `ERROR`). Verde pero reportado en el correo: tiendas omitidas (verde sin costo, etc.), CSA bloqueada tras un CEI rechazado, cancelados.
+
+**Tablas (migración 011, aplicar a mano en Supabase antes de habilitar).**
+- `sps_transformaciones_fruver_docs`: un registro por documento (CEI/CSA) por tienda, día y corrida; `lineas` JSONB, `payload`, `respuesta`, `status`, `intentos`.
+- `sps_transformaciones_fruver_corridas`: historial de ejecuciones (una fila por corrida no dry-run) con `resultado` (`PROCESADO`, `SIN_NEGATIVOS`, `CON_FALLO`, `ERROR_FATAL`), contadores y metadatos de GitHub Actions.
+
+**Variables.**
+
+| Variable | Dónde | Default | Descripción |
+|---|---|---|---|
+| `TRANSF_FRUVER_HABILITADO` | Variable del repo | (vacío = apagado) | Debe ser `true` para que el job corra (el workflow y el runner lo validan) |
+| `TRANSF_FRUVER_BODEGAS_EXCLUIDAS` | Variable del repo | `PV009` | Lista separada por comas; un valor configurado **reemplaza** el default |
+| `TRANSF_FRUVER_UNIDAD_NEGOCIO` | Variable del repo | `002` | Unidad de negocio de los movimientos |
+| `TRANSF_FRUVER_QUERY_INVENTARIO` | Variable del repo | `TRANSF_NEG_QUERY_INVENTARIO` o `merkahorro_items_inventario_costo_dev_transformaciones` | Query Connekta de inventario |
+| `TRANSF_FRUVER_DIAS_REANUDAR` | Variable del repo | `3` | Ventana (días) para reanudar documentos |
+| `TRANSF_FRUVER_COS` | Input `cos` del dispatch | vacío (todas) | Filtro de CO |
+| `TRANSF_FRUVER_CORRIDA` | Calculada por el workflow | schedule: `1540`/`2200`; dispatch: input `corrida` o `M`+HHmm | Slot de la corrida |
+| `TRANSF_FRUVER_MANUAL` | Calculada por el workflow | `true` en todo dispatch | Evita que una corrida manual sin etiqueta use `1540`/`2200` |
+| `NOTIFY_TRANSF_FRUVER_EMAILS` | Secret | `NOTIFY_TRANSF_EMAILS` -> `NOTIFY_EMAILS` | Destinatarios del correo |
+
+Se reutilizan los secrets `CONNI_KEY`, `CONNI_TOKEN`, `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `CIA`, `SMTP_*`.
+
+**Cómo habilitarlo.**
+1. Aplicar `migrations/011_create_sps_transformaciones_fruver.sql` en Supabase.
+2. Probar con el dispatch manual: `dry_run=true` (imprime los payloads sin enviar), luego `entorno=QA` y `cos=<un CO>` para un primer envío limitado.
+3. (El dispatch manual con `dry_run=true` corre aunque el flujo esté apagado; los schedule y cualquier envío real requieren la variable.) Crear la variable del repo `TRANSF_FRUVER_HABILITADO=true` (Settings > Secrets and variables > Actions > Variables). Para apagarlo, borrarla o ponerla distinta de `true`.
+
+**Correo y registro.** Al terminar cada corrida (no dry-run) se envía un resumen (tiendas, documentos, omitidas con su motivo, alertas) y se inserta una fila en `sps_transformaciones_fruver_corridas`.
+
+**Pruebas.** `node --test test/transformacionFruverPlan.test.js test/transformacionFruverFlujo.test.js` (puras, con dependencias inyectadas: no tocan Siesa ni Supabase).
 
 ---
 

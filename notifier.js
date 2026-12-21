@@ -708,6 +708,105 @@ async function sendTransformacionNegativosNotification(resultado, deps = {}) {
 }
 
 // ──────────────────────────────────────────────────────────
+// Notificación de TRANSFORMACIÓN FRUVER PLÁTANO NEGATIVO (un CEI + un CSA por tienda con maduro negativo)
+// ──────────────────────────────────────────────────────────
+// Destinatarios: NOTIFY_TRANSF_FRUVER_EMAILS -> NOTIFY_TRANSF_EMAILS -> NOTIFY_EMAILS
+function getNotifyTransfFruverEmails() {
+    return (process.env.NOTIFY_TRANSF_FRUVER_EMAILS || process.env.NOTIFY_TRANSF_EMAILS || process.env.NOTIFY_EMAILS || '')
+        .split(',')
+        .map(e => e.trim())
+        .filter(Boolean);
+}
+
+// Construcción pura del correo (sin red): facilita las pruebas con transporte inyectado.
+function buildTransformacionFruverEmail(resultado) {
+    const r = resultado || {};
+    const a = r.alertas || {};
+    const ref = (f) => `${escapeHtml(f.fecha)} [${escapeHtml(f.corrida || r.corrida)}] CO ${escapeHtml(f.co)} ${escapeHtml(f.bodega)}${f.tipo_dto ? ` ${escapeHtml(f.tipo_dto)}` : ''}`;
+    const items = [];
+
+    (a.ambiguos || []).forEach(f => items.push(`<li><strong>AMBIGUO${f.previo ? ' (SENDING -> AMBIGUO al inicio)' : ''}</strong> ${ref(f)}: verificar manualmente en Siesa si el documento existe antes de reenviar. ${escapeHtml(String(f.error || '').slice(0, 300))}</li>`));
+    (a.desbalanceadas || []).forEach(f => items.push(`<li><strong>Tienda desbalanceada</strong> ${ref(f)}: ${escapeHtml(f.motivo)} (CSA ${escapeHtml(f.estadoCsa)})</li>`));
+    (a.pendientesDiaPrevio || []).forEach(f => items.push(`<li><strong>CSA pendiente de día previo</strong> ${ref(f)} (${escapeHtml(f.estado)}): el CEI quedó OK; no se reenvía automáticamente, revisar.</li>`));
+    (a.bloqueados || []).forEach(f => items.push(`<li><strong>CSA bloqueada</strong> ${ref(f)}${f.cantidad ? ` cantidad ${escapeHtml(f.cantidad)}` : ''}: ${escapeHtml(f.motivo)}</li>`));
+    (a.reenviosOtraCorrida || []).forEach(f => items.push(`<li><strong>CSA de corrida previa reenviada</strong> ${ref(f)} (corrida de origen ${escapeHtml(f.corrida)}, reenviada en ${escapeHtml(f.corridaActual)}) cantidad ${escapeHtml(f.cantidad)}: ${escapeHtml(f.resultado)}</li>`));
+    (a.erroresSiesa || []).forEach(f => items.push(`<li><strong>Siesa rechazó</strong> ${ref(f)}: ${escapeHtml(String(f.error).slice(0, 400))}</li>`));
+    (a.erroresGuardado || []).forEach(f => items.push(`<li><strong>No se pudo registrar</strong> (${escapeHtml(f.fase)}) ${ref(f)}${f.ok ? ' — Siesa SÍ lo aceptó: no reenviar manualmente' : ''}: ${escapeHtml(f.error)}</li>`));
+    (a.omitidos || []).forEach(f => items.push(`<li><strong>Tienda omitida ${escapeHtml(f.motivo)}</strong> CO ${escapeHtml(f.co)} ${escapeHtml(f.bodega)}${f.cantidad ? ` maduro negativo ${escapeHtml(f.cantidad)}` : ''}: ${escapeHtml(f.detalle || '')}</li>`));
+    (a.cancelados || []).forEach(f => items.push(`<li><strong>Cancelado</strong> (estado previo ${escapeHtml(f.estadoPrevio)}) ${ref(f)}</li>`));
+    if (r.abortada) items.push('<li><strong>Corrida abortada</strong>: quedaron tiendas sin procesar.</li>');
+
+    const nAlertas = items.length;
+    const esAlerta = nAlertas > 0 || (r.fallos || 0) > 0;
+    const filas = (r.detalle || []).map((d, i) => `
+        <tr${i % 2 === 0 ? '' : ' style="background: #f9f9f9;"'}>
+            <td style="padding: 6px 8px;">${escapeHtml(d.co)}</td>
+            <td style="padding: 6px 8px; text-align: center;">${escapeHtml(d.bodega)}</td>
+            <td style="padding: 6px 8px; text-align: center;">${escapeHtml(d.tipo_dto)}</td>
+            <td style="padding: 6px 8px; text-align: right;">${escapeHtml(d.cantidad_total)}</td>
+            <td style="padding: 6px 8px; text-align: center;">${escapeHtml(d.resultado)}</td>
+        </tr>`).join('');
+
+    const color = esAlerta ? '#e67e22' : '#27ae60';
+    const html = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: Arial, sans-serif; background: #f5f5f5; padding: 20px;">
+  <div style="max-width: 700px; margin: 0 auto; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);">
+    <div style="background: ${color}; color: white; padding: 20px; text-align: center;">
+      <h2 style="margin: 0;">Transformación fruver plátano negativo</h2>
+      <p style="margin: 5px 0 0; opacity: 0.9;">${escapeHtml(r.fecha)} · Corrida ${escapeHtml(r.corrida)} · Entorno ${escapeHtml(r.entorno)} · Modo ${escapeHtml(r.modo)}</p>
+    </div>
+    <div style="padding: 20px;">
+      <p style="color: #555; font-size: 14px;">Tiendas nuevas: <strong>${escapeHtml(r.tiendas)}</strong> · Documentos enviados OK: <strong>${escapeHtml(r.documentos)}</strong> · Omitidas: <strong>${(a.omitidos || []).length}</strong> · Fallos: <strong>${escapeHtml(r.fallos)}</strong></p>
+      ${filas ? `
+      <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+        <thead>
+          <tr style="background: #ecf0f1;">
+            <th style="padding: 8px; text-align: left;">CO</th>
+            <th style="padding: 8px; text-align: center;">Bodega</th>
+            <th style="padding: 8px; text-align: center;">Documento</th>
+            <th style="padding: 8px; text-align: right;">Cantidad (kg)</th>
+            <th style="padding: 8px; text-align: center;">Resultado</th>
+          </tr>
+        </thead>
+        <tbody>${filas}</tbody>
+      </table>` : '<p style="color: #999;">Sin documentos enviados.</p>'}
+      ${items.length > 0 ? `
+      <div style="margin-top: 20px; padding: 12px; background: #fff8e1; border-left: 4px solid #e67e22; border-radius: 4px;">
+        <p style="margin: 0 0 8px; font-weight: bold; color: #e67e22;">Alertas (${items.length}):</p>
+        <ul style="margin: 0; padding-left: 20px; color: #555; font-size: 13px; line-height: 1.6;">${items.join('')}</ul>
+      </div>` : ''}
+      <p style="margin-top: 20px; font-size: 13px; color: #999; text-align: center;">
+        Generado automáticamente por SiesaPOS Sync.
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    const subject = `${esAlerta ? '[ALERTA]' : '[OK]'} [SiesaPOS] Transformación fruver plátano ${r.fecha} ${r.corrida} (${r.documentos} doc${nAlertas > 0 ? `, ${nAlertas} alerta(s)` : ''})`;
+    return { subject, html, nAlertas };
+}
+
+// `deps.transport` permite inyectar un transporte en pruebas (nunca enviar correo real).
+async function sendTransformacionFruverNotification(resultado, deps = {}) {
+    const emails = getNotifyTransfFruverEmails();
+    if (emails.length === 0) {
+        console.log('NOTIFY_TRANSF_FRUVER_EMAILS/NOTIFY_TRANSF_EMAILS/NOTIFY_EMAILS no configurado — se omite notificación de fruver.');
+        return;
+    }
+    const { subject, html } = buildTransformacionFruverEmail(resultado);
+    try {
+        const info = await (deps.transport || transporter).sendMail({ from: SMTP_FROM, to: emails.join(', '), subject, html });
+        console.log(`Notificación de fruver enviada a ${emails.join(', ')}: ${info && info.messageId}`);
+    } catch (err) {
+        console.error(`Error enviando notificación de fruver: ${err.message}`);
+    }
+}
+
+// ──────────────────────────────────────────────────────────
 // Notificación de LÍNEAS EN $0 omitidas (obsequios del POS)
 // Siesa no acepta movimientos de inventario con valor bruto 0, así que esas líneas no se
 // envían y el inventario en Siesa no las descuenta. Va a los mismos destinatarios del CPE
@@ -806,4 +905,6 @@ module.exports = {
     sendTransformacionNotification,
     sendTransformacionNegativosNotification,
     buildTransformacionNegativosEmail,
+    sendTransformacionFruverNotification,
+    buildTransformacionFruverEmail,
 };

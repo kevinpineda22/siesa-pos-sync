@@ -590,6 +590,8 @@ module.exports = {
     registrarCorridaNegativos,
     resumirCorridaNegativos,
     mapearInventario,
+    leerInventarioDefault,
+    enviarDefault,
     QUERY_INVENTARIO_POR_DEFECTO,
     COLUMNAS_POR_DEFECTO,
     MOTIVO_CEI_POSIBLEMENTE_ENVIADO,

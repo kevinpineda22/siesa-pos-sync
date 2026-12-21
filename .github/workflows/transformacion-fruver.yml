@@ -1,0 +1,122 @@
+name: Transformacion fruver platano negativo (15:40 y 22:00)
+
+# Donde el inventario de PLATANO MADURO EXTRA KILO (0188703) esta negativo en una tienda (CO + bodega),
+# registra en Siesa la ENTRADA de maduro (CEI, costo = costo unitario del PLATANO VERDE 0179773 de la misma
+# tienda) y la SALIDA de verde (CSA) por la misma cantidad. La bodega PV009 se excluye por defecto.
+# Corre DENTRO del runner de GitHub Actions (node directo), no via Vercel.
+#
+# PAUSADO por defecto: el cron solo corre si la variable del repo TRANSF_FRUVER_HABILITADO vale 'true'
+# (Settings > Secrets and variables > Actions > Variables). Antes aplicar la migracion 011.
+# Un dispatch manual con dry_run=true corre aunque el flujo este apagado (no envia ni escribe nada).
+# Workflow independiente: NO modifica ni depende de transformacion-carnes.yml (sync-pos.yml sigue
+# disparandose solo con el nombre de ese workflow).
+
+on:
+  schedule:
+    # 03:40 pm hora Colombia (COT, UTC-5, sin horario de verano) = 20:40 UTC del mismo dia.
+    - cron: '40 20 * * *'
+    # 10:00 pm hora Colombia = 03:00 UTC del dia siguiente.
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      fecha:
+        description: 'Dia a procesar YYYY-MM-DD (vacio = hoy en Bogota). Una fecha pasada solo reanuda documentos pendientes.'
+        required: false
+        default: ''
+      dry_run:
+        description: 'PRUEBA: no envia a Siesa ni escribe en Supabase, solo muestra los payloads.'
+        required: false
+        type: choice
+        options: ['false', 'true']
+        default: 'false'
+      entorno:
+        description: 'Entorno de ESCRITURA (default QA). PROD solo para el cron o para reprocesar un dia real.'
+        required: false
+        type: choice
+        options: ['QA', 'PROD']
+        default: 'QA'
+      corrida:
+        description: 'Etiqueta de la corrida (1-8 alfanumericos). Vacio = etiqueta manual M+HHmm de Bogota (ej. M1612), que NO ocupa los slots 1540/2200. Para reintentar una corrida programada usar su etiqueta (1540 o 2200): reintentar la MISMA etiqueta no duplica documentos.'
+        required: false
+        default: ''
+      cos:
+        description: 'CO(s) a procesar (ej. 005 o 001,005). Vacio = todas.'
+        required: false
+        default: ''
+
+# Evita que dos corridas se solapen (no cancela la que esta en curso: puede haber documentos en vuelo hacia Siesa).
+concurrency:
+  group: transformacion-fruver
+  cancel-in-progress: false
+
+jobs:
+  transformacion-fruver:
+    # Los schedule SOLO corren con la variable en 'true'. Un dispatch manual con dry_run=true corre aunque este apagado.
+    if: vars.TRANSF_FRUVER_HABILITADO == 'true' || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          # Node >= 22 es REQUERIDO: @supabase/supabase-js necesita WebSocket nativo.
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      # Dia objetivo (misma regla que transformacion-carnes.yml): en schedule, fecha de Bogota de hace 4 horas
+      # (a las 15:40 y a las 22:00 COT da el dia en curso aunque GitHub retrase la corrida).
+      - name: Calcular fecha objetivo
+        id: fecha
+        env:
+          EVENTO: ${{ github.event_name }}
+          FECHA_INPUT: ${{ github.event.inputs.fecha }}
+        run: |
+          if [ "$EVENTO" = "schedule" ]; then
+            FECHA=$(TZ=America/Bogota date -d '4 hours ago' +%F)
+          else
+            FECHA="$FECHA_INPUT"
+          fi
+          echo "Fecha objetivo: '${FECHA}'"
+          echo "fecha=${FECHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Ejecutar transformacion fruver platano negativo
+        run: node scripts/runTransformacionFruverCron.js
+        env:
+          # --- Credenciales / conexion (GitHub Secrets) ---
+          CONNI_KEY: ${{ secrets.CONNI_KEY }}
+          CONNI_TOKEN: ${{ secrets.CONNI_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          CIA: ${{ secrets.CIA }}
+          # --- Configuracion del flujo ---
+          TRANSF_FRUVER_HABILITADO: ${{ vars.TRANSF_FRUVER_HABILITADO }}
+          # El cron escribe a Siesa PROD. El dispatch manual usa el input 'entorno' (default QA).
+          ENTORNO_SIESA_TRANSF: ${{ github.event.inputs.entorno || 'PROD' }}
+          TRANSF_FECHA: ${{ steps.fecha.outputs.fecha }}
+          TRANSF_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          # Corrida (slot): el schedule de las 20:40 UTC es la de 15:40 COT, el otro la de 22:00 COT.
+          # En dispatch se usa el input; vacio = etiqueta manual distinta (M + HHmm Bogota) para no ocupar 1540/2200.
+          TRANSF_FRUVER_CORRIDA: ${{ github.event_name == 'schedule' && (github.event.schedule == '40 20 * * *' && '1540' || '2200') || github.event.inputs.corrida || '' }}
+          # --- Especificas de fruver (vacio = default en codigo) ---
+          TRANSF_FRUVER_BODEGAS_EXCLUIDAS: ${{ vars.TRANSF_FRUVER_BODEGAS_EXCLUIDAS || '' }}
+          TRANSF_FRUVER_UNIDAD_NEGOCIO: ${{ vars.TRANSF_FRUVER_UNIDAD_NEGOCIO || '' }}
+          TRANSF_FRUVER_QUERY_INVENTARIO: ${{ vars.TRANSF_FRUVER_QUERY_INVENTARIO || vars.TRANSF_NEG_QUERY_INVENTARIO || 'merkahorro_items_inventario_costo_dev_transformaciones' }}
+          TRANSF_FRUVER_DIAS_REANUDAR: ${{ vars.TRANSF_FRUVER_DIAS_REANUDAR || '' }}
+          # Filtro de CO (solo dispatch manual). El cron siempre va vacio (todas las tiendas).
+          # true en todo dispatch manual: una corrida manual sin etiqueta usa M+HHmm, nunca 1540/2200.
+          TRANSF_FRUVER_MANUAL: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+          TRANSF_FRUVER_COS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.cos || '' }}
+          # --- Notificaciones por correo (GitHub Secrets) ---
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          NOTIFY_TRANSF_FRUVER_EMAILS: ${{ secrets.NOTIFY_TRANSF_FRUVER_EMAILS }}
+          NOTIFY_TRANSF_EMAILS: ${{ secrets.NOTIFY_TRANSF_EMAILS }}
+          NOTIFY_EMAILS: ${{ secrets.NOTIFY_EMAILS }}
