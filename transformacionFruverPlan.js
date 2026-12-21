@@ -1,13 +1,13 @@
 // Pure planner for the "fruver platano negativo" transformation job.
 // No I/O, no env access, no network: everything comes in through arguments so it can be tested in isolation.
 //
-// Rule: in every (co, bodega) where MADURO (0188703) availability is negative, enter |negative| of MADURO (CEI)
+// Rule: in every (co, bodega) where MADURO (0189646) availability is negative, enter |negative| of MADURO (CEI)
 // valued at the VERDE (0179773) unit cost of the same store, and exit the same quantity of VERDE (CSA).
 // The full negative is transformed even if VERDE becomes negative (no capping by VERDE stock).
 
 const { DOC_ENTRADA, DOC_SALIDA, UNIDADES, aUnidadesCeil, normCo, parsearCosFiltro } = require('./transformacionNegativosPlan');
 
-const ITEM_MADURO = 188703;   // 0188703 PLATANO MADURO EXTRA KILO
+const ITEM_MADURO = 189646;   // 0189646 PLATANO MADURO EXTRA KILO
 const ITEM_VERDE = 179773;    // 0179773 PLATANO VERDE EXTRA KILO
 const UNIDAD_NEGOCIO_POR_DEFECTO = '002';
 const BODEGAS_EXCLUIDAS_POR_DEFECTO = ['PV009'];
@@ -18,7 +18,7 @@ const ESTADOS_BLOQUEAN = new Set(['SENDING', 'AMBIGUO']);
 
 const norm = (v) => (v ?? '').toString().trim();
 
-// Item codes may arrive as 188703, "188703" or "0188703": compare as integers. Anything else is NaN.
+// Item codes may arrive as 189646, "189646" or "0189646": compare as integers. Anything else is NaN.
 function normalizarItem(v) {
     const t = norm(v);
     if (!/^\d+$/.test(t)) return NaN;

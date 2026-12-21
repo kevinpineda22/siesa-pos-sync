@@ -1,5 +1,5 @@
 -- =============================================================
--- Migration 011: Fruver platano negative transformation (MADURO 0188703 <- VERDE 0179773)
+-- Migration 011: Fruver platano negative transformation (MADURO 0189646 <- VERDE 0179773)
 -- One row per Siesa document (CEI or CSA) per store (co, bodega), day AND run slot.
 -- The job runs twice a day (15:40 and 22:00 Bogota). `corrida` is the run slot
 -- ('1540', '2200' or a manual label): a retry of the same slot resumes its own rows

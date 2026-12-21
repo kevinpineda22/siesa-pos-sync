@@ -1,6 +1,6 @@
 name: Transformacion fruver platano negativo (15:40 y 22:00)
 
-# Donde el inventario de PLATANO MADURO EXTRA KILO (0188703) esta negativo en una tienda (CO + bodega),
+# Donde el inventario de PLATANO MADURO EXTRA KILO (0189646) esta negativo en una tienda (CO + bodega),
 # registra en Siesa la ENTRADA de maduro (CEI, costo = costo unitario del PLATANO VERDE 0179773 de la misma
 # tienda) y la SALIDA de verde (CSA) por la misma cantidad. La bodega PV009 se excluye por defecto.
 # Corre DENTRO del runner de GitHub Actions (node directo), no via Vercel.

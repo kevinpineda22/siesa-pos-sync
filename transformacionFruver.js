@@ -1,7 +1,7 @@
 // ============================================================================
 //  transformacionFruver.js - FRUVER PLATANO NEGATIVE TRANSFORMATION (I/O orchestrator)
 // ============================================================================
-//  Where MADURO (0188703) inventory is negative in a store (co, bodega), enters |negative| of MADURO (CEI) valued at
+//  Where MADURO (0189646) inventory is negative in a store (co, bodega), enters |negative| of MADURO (CEI) valued at
 //  the VERDE (0179773) unit cost of the same store and exits the same quantity of VERDE (CSA). Runs twice a day
 //  (15:40 and 22:00 Bogota); every run is a distinct "corrida" (slot) stored in the `corrida` column, so a retry of
 //  the same slot never duplicates documents while a later slot can process a negative that appeared again.

@@ -2070,7 +2070,7 @@ El flujo normal excluye al cliente genérico `222222222222` y el CO 012 no está
 
 ## 29. Flujo Transformación Fruver Plátano Negativo (15:40 y 22:00)
 
-**Qué hace.** En cada tienda (CO + bodega) donde el inventario disponible de **PLATANO MADURO EXTRA KILO (0188703)** está en negativo, registra en Siesa:
+**Qué hace.** En cada tienda (CO + bodega) donde el inventario disponible de **PLATANO MADURO EXTRA KILO (0189646)** está en negativo, registra en Siesa:
 
 - **CEI** (entrada, clase 61, concepto 601, motivo 06) de MADURO por `abs(disponible)`, con `COSTO_PROMEDIO_UNITARIO` = costo promedio unitario del **PLATANO VERDE EXTRA KILO (0179773)** de la **misma** tienda.
 - **CSA** (salida, clase 62, concepto 602, motivo 10) de VERDE por la misma cantidad (el conector exige costo en todos los movimientos: se envía el costo del verde).

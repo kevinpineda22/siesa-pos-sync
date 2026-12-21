@@ -12,9 +12,9 @@ const fila = (co, bodega, item, disponible, costo = 5000, um = 'KL') => ({ co, b
 const plan = (inventario, extra = {}) => planificarFruver({ ...base, inventario, ...extra });
 
 test('normalizarItem handles numbers, strings and zero padded codes; rejects garbage', () => {
-    assert.strictEqual(normalizarItem(188703), ITEM_MADURO);
-    assert.strictEqual(normalizarItem('188703'), ITEM_MADURO);
-    assert.strictEqual(normalizarItem('0188703'), ITEM_MADURO);
+    assert.strictEqual(normalizarItem(189646), ITEM_MADURO);
+    assert.strictEqual(normalizarItem('189646'), ITEM_MADURO);
+    assert.strictEqual(normalizarItem('0189646'), ITEM_MADURO);
     assert.strictEqual(normalizarItem(' 0179773 '), ITEM_VERDE);
     assert.ok(Number.isNaN(normalizarItem('ABC')));
     assert.ok(Number.isNaN(normalizarItem(null)));
@@ -26,7 +26,7 @@ test('formatDecimal pads to 20 chars with 4 decimals', () => {
 });
 
 test('negative maduro -> one CEI (maduro, verde cost) and one CSA (verde) with the same quantity', () => {
-    const r = plan([fila('001', 'B1', '0188703', -12.5, 9999), fila('001', 'B1', 179773, 40, 4321.5)]);
+    const r = plan([fila('001', 'B1', '0189646', -12.5, 9999), fila('001', 'B1', 179773, 40, 4321.5)]);
     assert.strictEqual(r.documentos.length, 2);
     const [cei, csa] = r.documentos;
     assert.strictEqual(cei.tipo_dto, 'CEI');
@@ -34,7 +34,7 @@ test('negative maduro -> one CEI (maduro, verde cost) and one CSA (verde) with t
     assert.strictEqual(cei.corrida, '1540');
     const mc = cei.payload.Movimientos[0];
     const ms = csa.payload.Movimientos[0];
-    assert.strictEqual(mc.ITEM, '0188703');
+    assert.strictEqual(mc.ITEM, '0189646');
     assert.strictEqual(ms.ITEM, '0179773');
     assert.strictEqual(mc.CANTIDAD, '000000000000012.5000');
     assert.strictEqual(ms.CANTIDAD, mc.CANTIDAD);
@@ -52,19 +52,19 @@ test('negative maduro -> one CEI (maduro, verde cost) and one CSA (verde) with t
 });
 
 test('quantity is rounded UP to 4 decimals (never leaves a residual negative); not capped by verde stock', () => {
-    const r = plan([fila('001', 'B1', 188703, -3.00001), fila('001', 'B1', 179773, 0.5, 100)]);
+    const r = plan([fila('001', 'B1', 189646, -3.00001), fila('001', 'B1', 179773, 0.5, 100)]);
     assert.strictEqual(r.documentos[0].payload.Movimientos[0].CANTIDAD, '000000000000003.0001');
     assert.strictEqual(r.documentos[1].payload.Movimientos[0].CANTIDAD, '000000000000003.0001'); // verde has only 0.5
 });
 
 test('non-negative maduro (zero or positive) is ignored', () => {
-    const r = plan([fila('001', 'B1', 188703, 0), fila('001', 'B2', 188703, 4), fila('001', 'B1', 179773, 5)]);
+    const r = plan([fila('001', 'B1', 189646, 0), fila('001', 'B2', 189646, 4), fila('001', 'B1', 179773, 5)]);
     assert.strictEqual(r.documentos.length, 0);
     assert.strictEqual(r.omitidos.length, 0);
 });
 
 test('bodega PV009 is excluded by default (case insensitive) and the list is configurable', () => {
-    const inv = [fila('009', 'pv009', 188703, -2), fila('009', 'pv009', 179773, 9, 10), fila('010', 'PV010', 188703, -2), fila('010', 'PV010', 179773, 9, 10)];
+    const inv = [fila('009', 'pv009', 189646, -2), fila('009', 'pv009', 179773, 9, 10), fila('010', 'PV010', 189646, -2), fila('010', 'PV010', 179773, 9, 10)];
     const r = plan(inv);
     assert.deepStrictEqual(r.documentos.map(d => d.bodega), ['PV010', 'PV010']);
     const r2 = plan(inv, { bodegasExcluidas: 'PV010' });
@@ -76,11 +76,11 @@ test('bodega PV009 is excluded by default (case insensitive) and the list is con
 
 test('verde missing row, missing cost or cost <= 0 -> store skipped and reported, never cost 0', () => {
     const r = plan([
-        fila('001', 'SIN_FILA', 188703, -1),
-        fila('001', 'COSTO0', 188703, -1), fila('001', 'COSTO0', 179773, 5, 0),
-        fila('001', 'COSTONULL', 188703, -1), fila('001', 'COSTONULL', 179773, 5, null),
-        fila('001', 'COSTONEG', 188703, -1), fila('001', 'COSTONEG', 179773, 5, -3),
-        fila('001', 'OK', 188703, -1), fila('001', 'OK', 179773, 5, 7)
+        fila('001', 'SIN_FILA', 189646, -1),
+        fila('001', 'COSTO0', 189646, -1), fila('001', 'COSTO0', 179773, 5, 0),
+        fila('001', 'COSTONULL', 189646, -1), fila('001', 'COSTONULL', 179773, 5, null),
+        fila('001', 'COSTONEG', 189646, -1), fila('001', 'COSTONEG', 179773, 5, -3),
+        fila('001', 'OK', 189646, -1), fila('001', 'OK', 179773, 5, 7)
     ]);
     assert.deepStrictEqual(r.documentos.map(d => d.bodega), ['OK', 'OK']);
     const motivos = Object.fromEntries(r.omitidos.map(o => [o.bodega, o.motivo]));
@@ -90,8 +90,8 @@ test('verde missing row, missing cost or cost <= 0 -> store skipped and reported
 
 test('UM mismatch or missing UM skips the store', () => {
     const r = plan([
-        fila('001', 'A', 188703, -1, 1, 'KL'), fila('001', 'A', 179773, 5, 7, 'UN'),
-        fila('001', 'B', 188703, -1, 1, ''), fila('001', 'B', 179773, 5, 7, 'KL')
+        fila('001', 'A', 189646, -1, 1, 'KL'), fila('001', 'A', 179773, 5, 7, 'UN'),
+        fila('001', 'B', 189646, -1, 1, ''), fila('001', 'B', 179773, 5, 7, 'KL')
     ]);
     assert.strictEqual(r.documentos.length, 0);
     assert.deepStrictEqual(r.omitidos.map(o => o.motivo).sort(), ['UM_DISTINTA', 'UM_FALTANTE']);
@@ -99,8 +99,8 @@ test('UM mismatch or missing UM skips the store', () => {
 
 test('conflicting duplicate inventory rows skip the store; identical duplicates collapse', () => {
     const r = plan([
-        fila('001', 'A', 188703, -1), fila('001', 'A', 188703, -2), fila('001', 'A', 179773, 5, 7),
-        fila('001', 'B', 188703, -1), fila('001', 'B', 188703, -1), fila('001', 'B', 179773, 5, 7)
+        fila('001', 'A', 189646, -1), fila('001', 'A', 189646, -2), fila('001', 'A', 179773, 5, 7),
+        fila('001', 'B', 189646, -1), fila('001', 'B', 189646, -1), fila('001', 'B', 179773, 5, 7)
     ]);
     assert.deepStrictEqual(r.documentos.map(d => d.bodega), ['B', 'B']);
     assert.strictEqual(r.omitidos[0].motivo, 'INVENTARIO_DUPLICADO');
@@ -108,16 +108,16 @@ test('conflicting duplicate inventory rows skip the store; identical duplicates 
 
 test('other items and unparseable availability are ignored; CO filter limits the plan', () => {
     const inv = [
-        fila('001', 'A', 15207, -9), fila('001', 'A', 188703, 'x'),
-        fila('002', 'B', 188703, -1), fila('002', 'B', 179773, 5, 7),
-        fila('003', 'C', 188703, -1), fila('003', 'C', 179773, 5, 7)
+        fila('001', 'A', 15207, -9), fila('001', 'A', 189646, 'x'),
+        fila('002', 'B', 189646, -1), fila('002', 'B', 179773, 5, 7),
+        fila('003', 'C', 189646, -1), fila('003', 'C', 179773, 5, 7)
     ];
     assert.strictEqual(plan(inv).documentos.length, 4);
     assert.deepStrictEqual(plan(inv, { cos: '002' }).documentos.map(d => d.co), ['002', '002']);
 });
 
 test('idempotency: same fecha+corrida already planned is not planned again (retry resumes)', () => {
-    const inv = [fila('001', 'A', 188703, -1), fila('001', 'A', 179773, 5, 7)];
+    const inv = [fila('001', 'A', 189646, -1), fila('001', 'A', 179773, 5, 7)];
     const previos = [{ fecha: FECHA, corrida: '1540', co: '001', bodega: 'A', tipo_dto: 'CEI', status: 'OK' }];
     const r = plan(inv, { previos });
     assert.strictEqual(r.documentos.length, 0);
@@ -125,7 +125,7 @@ test('idempotency: same fecha+corrida already planned is not planned again (retr
 });
 
 test('a later corrida DOES plan a store that went negative again after an OK run of the earlier slot', () => {
-    const inv = [fila('001', 'A', 188703, -3), fila('001', 'A', 179773, 5, 7)];
+    const inv = [fila('001', 'A', 189646, -3), fila('001', 'A', 179773, 5, 7)];
     const previos = [
         { fecha: FECHA, corrida: '1540', co: '001', bodega: 'A', tipo_dto: 'CEI', status: 'OK' },
         { fecha: FECHA, corrida: '1540', co: '001', bodega: 'A', tipo_dto: 'CSA', status: 'OK' }
@@ -136,7 +136,7 @@ test('a later corrida DOES plan a store that went negative again after an OK run
 });
 
 test('a possibly-posted (SENDING/AMBIGUO) document of the same day blocks the store in a later corrida', () => {
-    const inv = [fila('001', 'A', 188703, -3), fila('001', 'A', 179773, 5, 7)];
+    const inv = [fila('001', 'A', 189646, -3), fila('001', 'A', 179773, 5, 7)];
     const previos = [{ fecha: FECHA, corrida: '1540', co: '001', bodega: 'A', tipo_dto: 'CEI', status: 'AMBIGUO' }];
     const r = plan(inv, { previos, corrida: '2200' });
     assert.strictEqual(r.documentos.length, 0);
@@ -144,7 +144,7 @@ test('a possibly-posted (SENDING/AMBIGUO) document of the same day blocks the st
 });
 
 test('unit of business is configurable; note keeps the phrase and a bounded length', () => {
-    const r = plan([fila('001', 'A', 188703, -1), fila('001', 'A', 179773, 5, 7)], { unidadNegocio: '005' });
+    const r = plan([fila('001', 'A', 189646, -1), fila('001', 'A', 179773, 5, 7)], { unidadNegocio: '005' });
     assert.strictEqual(r.documentos[0].payload.Movimientos[0].UNIDAD_NEGOCIO, '005');
     const nota = notaDocumento(DOC_ENTRADA, FECHA, '001', 'A'.repeat(200));
     assert.ok(nota.length <= 100);

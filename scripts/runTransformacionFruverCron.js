@@ -2,7 +2,7 @@
  * runTransformacionFruverCron.js
  *
  * Entry point of the FRUVER PLATANO NEGATIVE TRANSFORMATION job (GitHub Actions, twice a day: 15:40 and 22:00 COT).
- * In every store (CO + bodega) where MADURO (0188703) inventory is negative, sends ONE CEI (MADURO entry, valued at
+ * In every store (CO + bodega) where MADURO (0189646) inventory is negative, sends ONE CEI (MADURO entry, valued at
  * the VERDE unit cost of the store) and ONE CSA (VERDE exit, same quantity). Bodega PV009 is excluded by default.
  * Runs directly on the GitHub Actions runner (not through Vercel).
  *

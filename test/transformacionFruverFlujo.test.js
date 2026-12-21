@@ -35,7 +35,7 @@ function entorno({ inventario, respuestas = [], db = [] } = {}) {
 }
 const correr = (env, extra = {}, ahora = AHORA_1540) => transformacionFruver({ ahora, fecha: FECHA, queryInventario: 'q', ...extra }, env.deps);
 
-const INV_NEG = [inv('001', 'A', '0188703', -4), inv('001', 'A', '0179773', 10, 3000)];
+const INV_NEG = [inv('001', 'A', '0189646', -4), inv('001', 'A', '0179773', 10, 3000)];
 
 test('15:40 run: CEI then CSA, today allowed (no 21:30 guard), corrida 1540, run recorded and notified', async () => {
     const e = entorno({ inventario: INV_NEG });
@@ -72,7 +72,7 @@ test('22:00 run processes a maduro that went negative again after the 15:40 run'
 });
 
 test('22:00 run with maduro back to non-negative sends nothing and records SIN_NEGATIVOS', async () => {
-    const e = entorno({ inventario: [inv('001', 'A', '0188703', 3), inv('001', 'A', '0179773', 10, 3000)] });
+    const e = entorno({ inventario: [inv('001', 'A', '0189646', 3), inv('001', 'A', '0179773', 10, 3000)] });
     const r = await correr(e, {}, AHORA_2200);
     assert.strictEqual(e.posts.length, 0);
     assert.strictEqual(e.corridas[0].resultado, 'SIN_NEGATIVOS');
@@ -80,7 +80,7 @@ test('22:00 run with maduro back to non-negative sends nothing and records SIN_N
 });
 
 test('verde without cost: store skipped, nothing posted, job stays green and the skip is reported', async () => {
-    const e = entorno({ inventario: [inv('001', 'A', '0188703', -4), inv('001', 'A', '0179773', 10, 0)] });
+    const e = entorno({ inventario: [inv('001', 'A', '0189646', -4), inv('001', 'A', '0179773', 10, 0)] });
     const r = await correr(e);
     assert.strictEqual(e.posts.length, 0);
     assert.strictEqual(r.alertas.omitidos.length, 1);
@@ -90,7 +90,7 @@ test('verde without cost: store skipped, nothing posted, job stays green and the
 });
 
 test('PV009 never produces documents', async () => {
-    const e = entorno({ inventario: [inv('009', 'PV009', '0188703', -4), inv('009', 'PV009', '0179773', 10, 3000)] });
+    const e = entorno({ inventario: [inv('009', 'PV009', '0189646', -4), inv('009', 'PV009', '0179773', 10, 3000)] });
     await correr(e);
     assert.strictEqual(e.posts.length, 0);
 });
@@ -220,7 +220,7 @@ test('same-day resend of a CSA from the previous slot is reported in alertas wit
         lineas: [{ nro: 1, item: 179773, um: 'KL', costo: 3000, cantidad: 4, estado: 'ACTIVA' }],
         cantidad_total: 4, lineas_activas: 1, payload: { Documentos: [{ TIPO_DTO: tipo }], Movimientos: [] }
     });
-    const e = entorno({ inventario: [inv('001', 'A', '0188703', 3), inv('001', 'A', '0179773', 10, 3000)], db: [mk('CEI', 'OK'), mk('CSA', 'ERROR')] });
+    const e = entorno({ inventario: [inv('001', 'A', '0189646', 3), inv('001', 'A', '0179773', 10, 3000)], db: [mk('CEI', 'OK'), mk('CSA', 'ERROR')] });
     const r = await correr(e, {}, AHORA_2200);
     assert.strictEqual(r.corrida, '2200');
     assert.strictEqual(e.posts.length, 1);
