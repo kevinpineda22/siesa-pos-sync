@@ -1,7 +1,7 @@
 /**
  * runCron.js — Punto de entrada del job diario de AJUSTE DE COSTOS / ACUMULACIÓN.
  *
- * Corre una sola vez al día (GitHub Actions, 9:13pm COT) directamente en el runner.
+ * Corre una sola vez al día (GitHub Actions, 12:07am COT, procesa el dia anterior) directamente en el runner.
  *
  * Los Kits solo se ajustan si su disponible está en negativo, así que una segunda corrida
  * no duplica nada (ver ajusteCostos.js).
