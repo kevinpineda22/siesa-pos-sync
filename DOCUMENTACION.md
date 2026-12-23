@@ -42,6 +42,7 @@ Backend Node.js + Frontend React que sincroniza ventas de un sistema POS hacia e
 26. [Flujo Transformación Tocino → Chicharrón (diario 10pm)](#26-flujo-transformación-tocino--chicharrón-diario-10pm)
 28. [Reproceso manual desde tablas acumuladas](#28-reproceso-manual-desde-tablas-acumuladas)
 29. [Flujo Transformación Fruver Plátano Negativo (15:40 y 22:00)](#29-flujo-transformación-fruver-plátano-negativo-1540-y-2200)
+30. [Ajuste de Costos / Acumulación y salida de componentes de kits (diario 9:50pm)](#30-ajuste-de-costos--acumulación-y-salida-de-componentes-de-kits-diario-950pm)
 
 ---
 
@@ -2127,6 +2128,57 @@ Se reutilizan los secrets `CONNI_KEY`, `CONNI_TOKEN`, `SUPABASE_URL`, `SUPABASE_
 **Correo y registro.** Al terminar cada corrida (no dry-run) se envía un resumen (tiendas, documentos, omitidas con su motivo, alertas) y se inserta una fila en `sps_transformaciones_fruver_corridas`.
 
 **Pruebas.** `node --test test/transformacionFruverPlan.test.js test/transformacionFruverFlujo.test.js` (puras, con dependencias inyectadas: no tocan Siesa ni Supabase).
+
+## 30. Ajuste de Costos / Acumulación y salida de componentes de kits (diario 9:50pm)
+
+**Qué hace.** Job diario (`.github/workflows/ajuste-costos.yml`, cron `50 2 * * *` UTC = **9:50 pm Bogotá**, procesa el **día en curso**; el `workflow_dispatch` conserva el input `fecha`). Código en `costos-acumulacion/`. Envía a Siesa un **ajuste de inventario** (conector 253797 `AJUSTE_INVENTARIO_DEV_ACUMULACION`, un documento por bodega):
+- **Ítems con costo 0**: 1 unidad para fijarles costo (costo de otra instalación por prioridad; si no hay, `$1`).
+- **Kits** (`TipoItem = Kit`): solo si el disponible de la bodega está **negativo**; la entrada es `|disponible|` y lo deja en 0.
+
+La query lee las tablas vivas del POS (que solo conservan el día en curso). Si el POS ya cerró el día la consulta viene vacía y se avisa en el log.
+
+**Kits definidos en Supabase.** Los administradores definen los kits/combos en `carnes_kits` (`codigo_item` sin ceros a la izquierda, `activo`, `costo_inicial`) y `carnes_kit_componentes` (`unidad_medida` `KL`|`UND`, `cantidad_base`, `cantidad_requerida`, `orden`) (migraciones 056 y **057** del Backend-Carnes). El job usa el mismo proyecto Supabase que el resto (`SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, cliente de `logger.js`).
+
+**Regla de salida de componentes.** Cuando un kit **activo y definido** recibe una entrada de `Q` unidades en una bodega, se emite una **salida (CSA)** de cada componente por:
+
+```
+cantidad = Q × cantidad_base × cantidad_requerida      (redondeada a 4 decimales)
+```
+
+Ej.: Picada navideña, chorizo con base 2 UND y requerida 1 → 2 UND por combo; Q = 5 → 10 UND. Los demás componentes con base 1 salen por su `cantidad_requerida` por combo. Si dos kits de la misma bodega comparten componente, se suman en una sola línea. Un ítem `Kit` en Siesa **no definido** (o inactivo) en `carnes_kits` conserva el comportamiento anterior: solo entrada, sin salida de componentes (se lista en el log como "NO están definidos").
+
+**Costo de la entrada del kit (definido).** Costo promedio **propio** del kit (misma instalación/CO) si es `> 0`; si no, su `costo_inicial` de `carnes_kits`; si tampoco, el kit se **omite** (ni entrada ni salida), queda en el listado de descartados y el job termina en **rojo**. Nunca se usa el costo de otra sede ni el `$1` para un kit definido. Las entradas de kits no definidos siguen con la regla anterior.
+
+**Documento de salida.** Reutiliza los constructores del flujo de transformaciones (`transformacionNegativosPlan.js`: `construirPayloadDocumento`, `DOC_SALIDA`) y la máquina de estados del flujo fruver (`transformacionFruverEnvio.js`). Mismo conector **259946 `TRANSFORMACIONES_CARNES_DEV`** (overrides `TRANSF_ID_DOCUMENTO` / `TRANSF_NOMBRE_DOCUMENTO`) y mismo shape CSA del chicharrón: `CLASE_DTO` 62, `CONCEPTO` 602, `MOTIVO` 10, `CONSECUTIVO` `"0"`. Detalles de la decisión:
+- **Un CSA por (CO, bodega)** con todas las líneas de componentes de la corrida. `NOTA` = `Salida componentes kit <fecha> BOD <bodega>` (sin tildes, ≤ 100 caracteres; `(n)` si es la ronda n > 1).
+- **Entorno de escritura**: el de este job (`COSTOS_ENTORNO`, default PROD), NO `ENTORNO_SIESA_TRANSF` (default QA): la entrada y la salida van siempre al mismo Siesa.
+- **Costo de cada línea** (`COSTO_PROMEDIO_UNITARIO`, el conector lo exige): el costo promedio del componente en el **mismo CO** (de `merkahorro_costo_promedio_dev`, ya cargado por el job); si no hay, `0`, que es la convención del CSA del chicharrón (Siesa valoriza la salida con el costo promedio del insumo).
+- **Unidad de medida**: la `unidad_medida` del componente en `carnes_kit_componentes`.
+- **Unidad de negocio**: la del kit (la misma que resuelve el ajuste, columna `unidad_de_negocio` de la query), por línea.
+- **Cantidad Q**: la realmente enviada en la entrada (si Siesa pidió cubrir un faltante y la cantidad subió, la salida usa la cantidad final).
+
+**Orden e idempotencia (`sps_kits_salidas`, migración 012).** Una fila por CSA, llave única `(entorno, fecha, co, bodega, ronda)`. Flujo por corrida:
+1. Se leen las filas de los últimos 3 días (siempre, para reanudar aunque hoy no haya kits). `SENDING` huérfano y `PLANNED` sin entrada confirmada pasan a `AMBIGUO`.
+2. Se planifican las salidas de las entradas de hoy y se **guardan (INSERT) antes** de enviar la entrada. Si no se pueden guardar, esos kits no se ajustan.
+3. Se envía el ajuste de la bodega. **Solo si queda OK** se marca `entrada_ok = true` y se envía el CSA (`PLANNED → SENDING` con el payload exacto guardado antes del POST `→ OK | ERROR | AMBIGUO`). Si la entrada fue rechazada, el plan queda `CANCELADO`; si fue ambigua, `AMBIGUO` y no sale la salida.
+4. Al final se **reintentan** las filas de la ventana (hoy y días previos) en `PLANNED`/`ERROR` con `entrada_ok` (CSA rechazada o no enviada en una corrida previa). No se replanifican.
+
+Una segunda corrida el mismo día no duplica: un kit que ya quedó en 0 no recibe entrada nueva ni salida nueva. Si el kit vuelve a quedar negativo después de una primera salida, la nueva entrada genera una salida con `ronda` + 1. Una salida `AMBIGUO` (timeout, sin respuesta, 5xx sin detalle) **nunca** se reenvía sola: hay que verificar en Siesa si el documento existe y resolverlo a mano (corregir la fila a `OK` o `CANCELADO`, o borrarla si se va a reenviar a mano). Las filas pendientes (`PLANNED`/`ERROR` con entrada confirmada) también se reintentan en días posteriores, dentro de la ventana de 3 días; pasada la ventana ya no se reenvían solas pero se reportan en rojo en cada corrida hasta resolverlas a mano. Las `AMBIGUO` (de cualquier fecha) se reportan en rojo en cada corrida hasta que se resuelvan a mano (cambiar su estado en la tabla).
+
+**Tope por stock y pendiente (SIESA no permite componentes en negativo).** Al armar el CSA de una bodega, cada línea de componente se topa con `max(0, disponible)` de ese componente en esa bodega, leído de `merkahorro_consulta_inventario` (el mismo inventario que ya carga el job). Sin fila de inventario (p. ej. página faltante de la consulta) el stock es **desconocido**, no 0: no se topa, se envía lo requerido, la línea queda con `stockDesconocido: true` y la red de seguridad (Faltante Inv.) la reduce si Siesa la rechaza; se reporta aparte como "sin fila de inventario". Con varias filas de valores distintos se usa el mínimo (y se avisa en el log). Si dos kits o dos CO de la misma bodega comparten componente, el stock se reparte en orden (tope por bodega). Las líneas que quedan en 0 se omiten; si todas quedan en 0 no se envía CSA y la fila queda en el estado terminal `SIN_STOCK` (con `entrada_ok = true`). Por línea, `lineas` (JSONB) guarda `{ item, um, requerida, enviada, pendiente, estado: ACTIVA | SIN_STOCK, kits }` y la fila guarda `pendiente_total` (pendiente = requerida - enviada). Red de seguridad: si Siesa igual rechaza con `Item sin cantidad disponible ... Faltante Inv.: X` (stock desactualizado), se resta ese faltante de la línea (se quita si llega a 0) y se reintenta, hasta 5 rondas. El movimiento se ubica como en `siesaFaltantes.ubicarLinea` (coincidencia exacta sin ceros; si no, el ítem más largo que sea prefijo, p. ej. `0001705A-0001705`; con ítems repetidos se reduce el de mayor cantidad). El payload reducido se guarda ANTES de cada reintento (si no se puede guardar no se reintenta y queda en rojo) y la fila final conserva el payload y las líneas realmente enviados; el extra queda como pendiente. Si todas las líneas llegan a 0 la fila pasa a `SIN_STOCK`.
+
+**Reporte de pendientes.** El resumen del log lista, por bodega, kit y componente, lo pendiente (con requerido y enviado de la línea) y la línea `Kits:` incluye `SIN_STOCK` y la cantidad de pendientes. Es **solo reporte**: el pendiente por stock NO pone el job en rojo y NO se reintenta en días posteriores (decisión de negocio). No hay correo para este job (no existe notifier de ajuste-costos), solo el log del workflow.
+
+**Color del job.** Exit 1 si: algún ajuste fue rechazado (como antes); alguna CSA terminó `ERROR`/`AMBIGUO` o hay una `AMBIGUO` del día; falló el guardado en `sps_kits_salidas`; hay una CSA pendiente fuera de la ventana de reintento o una `AMBIGUO` sin resolver; no se pudo leer `carnes_kits`/`sps_kits_salidas` con kits por ajustar; o hay un kit definido omitido por falta de costo (o definición inválida). El resumen del log agrega la línea `Kits: definidos / sin definir / omitidos / salidas OK-ERROR-AMBIGUO-SIN_STOCK` y el reporte de pendientes.
+
+**Puesta en marcha (en orden).**
+1. Backend-Carnes: `sql/057_kits_costo_inicial.sql` (agrega `costo_inicial`).
+2. Este repo: `migrations/012_create_sps_kits_salidas.sql` (a mano en Supabase).
+3. Secrets `SUPABASE_URL` y `SUPABASE_SERVICE_KEY` ya existen en el repo (los usa fruver); el workflow ahora los pasa al job.
+4. Los administradores cargan en la app los `costo_inicial` de los kits sin costo propio (ej. 18045 COMBO AHORRADOR, 18044 COMBO PICADA NAVIDEÑA, 18046 COMBO SANCOCHO).
+5. Probar con `workflow_dispatch` `dry_run=true` (imprime el plan y los payloads de las salidas sin enviar ni escribir).
+
+**Pruebas.** `NODE_PATH=<node_modules> node --experimental-test-module-mocks --test test/kitsPlan.test.js test/ajusteCostosKits.test.js` (puras, con Connekta/Siesa/Supabase inyectados: no tocan nada real).
 
 ---
 

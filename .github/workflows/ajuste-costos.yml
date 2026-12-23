@@ -1,4 +1,4 @@
-name: Ajuste de Costos / Acumulacion (diario 12:07am)
+name: Ajuste de Costos / Acumulacion (diario 9:50pm)
 
 # Proyecto INDEPENDIENTE del sincronizador de ventas: vive en costos-acumulacion/ y no
 # comparte codigo con syncVentas.js ni sync011Gen.js.
@@ -7,23 +7,28 @@ name: Ajuste de Costos / Acumulacion (diario 12:07am)
 # bodega esta en negativo (ajusta ese negativo para dejarlo en 0), les asigna el costo hallado
 # en otra instalacion (o $1 si no hay) y los envia a Siesa con el conector 253797
 # (AJUSTE_INVENTARIO_DEV_ACUMULACION).
+#
+# Kits definidos en Supabase (carnes_kits): ademas de la entrada, emite una salida (CSA, conector
+# 259946) con sus componentes y guarda el estado en sps_kits_salidas (migracion 012).
 
 on:
   schedule:
-    # 12:07 am hora Colombia (COT, UTC-5, sin horario de verano) = 05:07 UTC.
-    # Procesa el dia ANTERIOR (ver paso "Calcular fecha"). Antes corria a las 9:13pm, pero a esa
-    # hora quedaban ventas del dia por entrar y los Kits sin negativo no se ajustaban
-    # (ancheta 0182223, bodega 00301, 21-dic-2026). Se mueve a medianoche a prueba (dic-2026).
+    # 9:50 pm hora Colombia (COT, UTC-5, sin horario de verano) = 02:50 UTC del dia siguiente.
+    # Procesa HOY (hora Bogota), el dia en curso.
     #
-    # ⚠️ La query lee las tablas VIVAS del POS (t9820/t9830). El 27-ago una corrida que salio a
-    #    las 12:18am devolvio 0 registros: si vuelve a pasar, hay que regresar a las 9:13pm
-    #    ('13 2 * * *') o adelantar la hora.
-    # El minuto :07 es a proposito: los cron a :00 y :30 son los mas congestionados en GitHub.
-    - cron: '7 5 * * *'
+    # ⚠️ La query lee las tablas VIVAS del POS (t9820/t9830), que solo conservan el dia en
+    #    curso: si el POS ya cerro el dia, la consulta viene vacia y no se ajusta nada.
+    #    Si empieza a devolver 0 registros, hay que adelantar esta hora. El cron de GitHub es en
+    #    UTC y puede retrasarse bajo carga (el 27-ago una corrida salio con 1h48m de retraso).
+    # ⚠️ Riesgo de cruzar la medianoche: el cron sale a las 9:50pm, asi que un retraso de mas de ~2h10m lo
+    #    pasa al dia siguiente de Bogota. Ahi la query viva ya no trae las ventas de ese dia, y como la fecha
+    #    objetivo es "hoy" tampoco procesaria nada util. Si GitHub se retrasa tanto, revisar la corrida y,
+    #    de ser necesario, correrla a mano con el input fecha antes del cierre del POS.
+    - cron: '50 2 * * *'
   workflow_dispatch:
     inputs:
       fecha:
-        description: 'PRUEBA: dia a procesar YYYY-MM-DD (vacio = hoy en Bogota; la corrida programada usa ayer).'
+        description: 'PRUEBA: dia a procesar YYYY-MM-DD (vacio = hoy en Bogota).'
         required: false
         default: ''
       dry_run:
@@ -62,19 +67,6 @@ jobs:
       - name: Instalar dependencias
         run: npm ci
 
-      # La corrida programada sale pasada la medianoche: procesa el dia anterior (hora Bogota).
-      # Una corrida manual usa la fecha del input, o hoy si va vacia.
-      - name: Calcular fecha
-        id: fecha
-        env:
-          FECHA_INPUT: ${{ github.event.inputs.fecha }}
-        run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "valor=$(TZ=America/Bogota date -d 'yesterday' +%F)" >> "$GITHUB_OUTPUT"
-          else
-            echo "valor=${FECHA_INPUT}" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Ejecutar ajuste de costos
         run: node costos-acumulacion/runCron.js
         env:
@@ -82,7 +74,10 @@ jobs:
           CONNI_KEY: ${{ secrets.CONNI_KEY }}
           CONNI_TOKEN: ${{ secrets.CONNI_TOKEN }}
           CIA: ${{ secrets.CIA }}
+          # Supabase: definicion de kits (carnes_kits) y estado de las salidas de componentes
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           # --- Configuracion del flujo ---
           COSTOS_ENTORNO: ${{ github.event.inputs.entorno || 'PROD' }}
-          COSTOS_FECHA: ${{ steps.fecha.outputs.valor }}
+          COSTOS_FECHA: ${{ github.event.inputs.fecha || '' }}
           COSTOS_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}

@@ -1,8 +1,10 @@
 /**
  * ajusteCostos.js — Ajuste diario de costos / acumulación
  * ============================================================================
- * Proyecto INDEPENDIENTE del sincronizador de ventas (syncVentas.js / sync011Gen.js):
- * no importa ni comparte código con ellos.
+ * Job diario (9:50pm Bogotá) que procesa el día en curso. Es independiente de syncVentas.js /
+ * sync011Gen.js: no comparte código con ellos. Para las salidas de componentes de los kits SÍ
+ * reutiliza los constructores y la máquina de estados del flujo de transformaciones (CSA del
+ * conector 259946) y el cliente Supabase del repo (ver kitsPlan.js y kitsSalidas.js).
  *
  * Qué hace, una vez al día:
  *   1. Lee `merkahorro_consultas_diarias_costo` → ítems vendidos hoy que necesitan ajuste:
@@ -13,16 +15,29 @@
  *          por "Item sin cantidad disponible", se reintenta con el FALTANTE que él reporta.
  *   2. Lee `merkahorro_costo_promedio_dev` → busca el costo del ítem en otra instalación.
  *      Si no tiene costo en ninguna, usa COSTO_FALLBACK ($1).
+ *      Kits DEFINIDOS en Supabase (`carnes_kits`): costo promedio propio del kit en su CO; si no
+ *      tiene, su `costo_inicial`; si tampoco, el kit se omite y se reporta (nunca $1 ni otra sede).
  *   3. Envía el ajuste a Siesa con el conector 253797 (AJUSTE_INVENTARIO_DEV_ACUMULACION),
  *      agrupando UN DOCUMENTO POR BODEGA.
+ *   4. Kits definidos: cuando la entrada de la bodega queda OK, emite UNA salida (CSA, conector
+ *      259946) con los componentes: Q × cantidad_base × cantidad_requerida de cada uno. Se persiste
+ *      en `sps_kits_salidas` (migración 012) para reintentar sin duplicar.
  *
  * Idempotencia:
  *   · Ítems con costo 0 → NATURAL: al quedar con costo > 0 dejan de aparecer en la query.
  *   · Kits → NATURAL: tras el ajuste el disponible queda en 0, así que una segunda corrida
  *     ya no lo ve en negativo y no ajusta nada.
+ *   · Salidas de componentes → `sps_kits_salidas`: una salida PLANNED/ERROR con entrada confirmada
+ *     se reintenta (no se replanifica); una AMBIGUO nunca se reenvía sola.
  * ============================================================================
  */
 const axios = require('axios');
+const {
+    normalizarKits, clasificarKitsEntrada, planificarSalidasKits, construirFilaSalida,
+    planificarReanudacionKits, claveItem, normalizarCo, pendientesDeFila, resumenSalida
+} = require('./kitsPlan');
+const { crearIOKits, enviarSalida, esTablaFaltante, clasificarErrorSiesa, TABLA_SALIDAS } = require('./kitsSalidas');
+const { guardarConReintento } = require('../transformacionNegativosEnvio');
 require('dotenv').config();
 
 // ── Configuración ───────────────────────────────────────────────────────────
@@ -35,6 +50,13 @@ const URL_ITEMS = `https://${CONNEKTA_DOMAIN}/api/connekta/v3/ejecutarconsulta?i
 const URL_COSTOS = `https://${CONNEKTA_DOMAIN}/api/connekta/v3/ejecutarconsulta?idCompania=${CIA}&descripcion=merkahorro_costo_promedio_dev`;
 const URL_INVENTARIO = `https://${CONNEKTA_DOMAIN}/api/connekta/v3/ejecutarconsulta?idCompania=${CIA}&descripcion=merkahorro_consulta_inventario`;
 const URL_SIESA = `https://${SIESA_DOMAIN}/api/siesa/v3.1/conectoresimportar?idCompania=${CIA}&idSistema=1&idDocumento=253797&nombreDocumento=AJUSTE_INVENTARIO_DEV_ACUMULACION`;
+
+// Salida de componentes de kits: mismo conector 259946 (TRANSFORMACIONES_CARNES_DEV) del chicharrón,
+// pero SIEMPRE en el entorno de escritura de este job, para que entrada y salida vayan al mismo Siesa.
+const CSA_ID_DOCUMENTO = process.env.TRANSF_ID_DOCUMENTO || '259946';
+const CSA_NOMBRE_DOCUMENTO = process.env.TRANSF_NOMBRE_DOCUMENTO || 'TRANSFORMACIONES_CARNES_DEV';
+const URL_SIESA_CSA = `https://${SIESA_DOMAIN}/api/siesa/v3.1/conectoresimportar?idCompania=${CIA}&idSistema=1&idDocumento=${CSA_ID_DOCUMENTO}&nombreDocumento=${CSA_NOMBRE_DOCUMENTO}`;
+const DIAS_REANUDAR_SALIDAS = 3;  // ventana para detectar salidas pendientes de días previos
 
 const COSTO_FALLBACK = 1;   // ítem sin costo en ninguna instalación
 const UN_FALLBACK = '001';  // unidad de negocio cuando el tipo_inv_serv no está mapeado
@@ -259,14 +281,31 @@ function variantesInstalacion(co) {
 //   2. La lista de prioridad de sedes (001 › 002 › 003 › 007 › 004 › 008).
 //   3. Cualquier otra instalación con costo (mejor un costo real que uno inventado).
 //   4. COSTO_FALLBACK ($1).
+// Costo promedio del ítem en su PROPIO centro de operación (sin mirar otras instalaciones).
+// Devuelve { costo, origen } o null si no tiene costo > 0 ahí.
+function costoPropio(item, mapa, co) {
+    const porInst = mapa.get(item) || {};
+    const propia = variantesInstalacion(co).find((inst) => porInst[inst] > 0);
+    return propia ? { costo: porInst[propia], origen: `su propio centro (instalación ${propia})` } : null;
+}
+
+// Igual que costoPropio, pero el ítem puede venir con o sin ceros a la izquierda (componentes de kits).
+function costoPropioFlexible(item, mapa, co) {
+    const base = claveItem(item);
+    const candidatos = [txt(item), base, base.padStart(LARGO_MAX_ITEM, '0')];
+    for (const c of candidatos) {
+        const r = costoPropio(c, mapa, co);
+        if (r) return r;
+    }
+    return null;
+}
+
 function resolverCosto(item, mapa, co) {
     const porInst = mapa.get(item) || {};
     const tieneCosto = (inst) => porInst[inst] > 0;
 
-    const propia = variantesInstalacion(co).find(tieneCosto);
-    if (propia) {
-        return { costo: porInst[propia], origen: `su propio centro (instalación ${propia})` };
-    }
+    const propia = costoPropio(item, mapa, co);
+    if (propia) return propia;
 
     const prioritaria = PRIORIDAD_INSTALACIONES.find(tieneCosto);
     if (prioritaria) {
@@ -375,19 +414,29 @@ async function enviarDocumento(doc) {
             const resumen = data ? JSON.stringify(data) : error.message;
 
             if (!detalle || ronda === MAX_RONDAS_FALTANTE) {
-                return { ok: false, mensaje: resumen };
+                return { ok: false, ambiguo: esAmbiguo(error), mensaje: resumen };
             }
 
             const cambios = aplicarFaltantes(payload, detalle);
             if (cambios.length === 0) {
-                return { ok: false, mensaje: resumen };   // no es un faltante corregible
+                return { ok: false, ambiguo: esAmbiguo(error), mensaje: resumen };   // no es un faltante corregible
             }
             cambios.forEach((c) => {
                 console.log(`   🔁 [Bodega ${bodega}] Item ${c.item}: faltan ${c.faltante} → cantidad ${c.anterior} → ${c.nueva}. Reintentando...`);
             });
         }
     }
-    return { ok: false, mensaje: `Se agotaron los ${MAX_RONDAS_FALTANTE} reintentos por faltante de inventario.` };
+    return { ok: false, ambiguo: false, mensaje: `Se agotaron los ${MAX_RONDAS_FALTANTE} reintentos por faltante de inventario.` };
+}
+
+// ¿No sabemos si Siesa creó el documento? (sin respuesta, timeout, 5xx sin detalle). Importa para los
+// kits: si la entrada es ambigua NO se puede asumir que falló ni que pasó, y su salida no se envía.
+function esAmbiguo(error) {
+    try {
+        return clasificarErrorSiesa(error).ambiguo === true;
+    } catch (_) {
+        return true;   // ante la duda, ambiguo (nunca se reenvía sola)
+    }
 }
 
 function listarDescartes(descartes) {
@@ -399,7 +448,41 @@ function listarDescartes(descartes) {
 }
 
 // ── Flujo principal ─────────────────────────────────────────────────────────
-async function ajustarCostos(opciones = {}) {
+function restarDias(fecha, dias) {
+    const d = new Date(`${fecha}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() - dias);
+    return d.toISOString().slice(0, 10);
+}
+
+const fechaCorta = (f) => String(f).slice(0, 10);
+const idSalida = (d) => ({ fecha: fechaCorta(d.fecha), ronda: d.ronda, co: d.co, bodega: d.bodega });
+// Reporte de componentes que no salieron por falta de stock (solo informativo: no pone el job en rojo ni se reintenta).
+function imprimirPendientes(pendientes) {
+    if (!pendientes || pendientes.length === 0) return;
+    console.log(`\n📋 PENDIENTE DE SALIDA por falta de stock (${pendientes.length} componente(s); solo reporte, no se reintenta):`);
+    pendientes.forEach((p) => console.log(`   Bodega ${p.bodega} | kit ${p.kit} | componente ${p.item} ${p.um}: pendiente ${p.pendiente} (línea: requerido ${p.requerida}, enviado ${p.enviada})`));
+}
+const etiquetaSalida = (d) => `CSA CO ${d.co} bodega ${d.bodega} (ronda ${d.ronda})`;
+const claveAjuste = (a) => `${a.item}|${a.bodega}`;
+
+// Cantidad que realmente quedó en el payload enviado de la entrada del kit (si Siesa pidió cubrir un
+// faltante, la cantidad pudo subir). La salida de componentes se calcula con ESA cantidad.
+function cantidadFinalEnviada(doc, a) {
+    const itemSiesa = a.item.padStart(LARGO_MAX_ITEM, '0');
+    const mov = doc.payload.Movimientos.find((m) => String(m.ITEM) === itemSiesa && String(m.BODEGA) === a.bodega);
+    return mov ? num(mov['1']) : a.cantidad;
+}
+
+// deps (opcional, para pruebas): { consultar, consultarPaginado, enviarDocumento, kits: { cargarKits, cargarSalidas,
+//   guardarSalida, insertarPlan, enviarCsa, esperar } }. Por defecto usa Connekta, Siesa y Supabase reales.
+async function ajustarCostos(opciones = {}, depsIn = {}) {
+    const d = {
+        consultar, consultarPaginado, enviarDocumento,
+        ...depsIn,
+        kits: { ...crearIOKits({ urlSiesa: URL_SIESA_CSA, headers }), ...(depsIn.kits || {}) }
+    };
+    const io = d.kits;
+
     const fechaObjetivo = txt(opciones.fecha || process.env.COSTOS_FECHA || hoyBogota());
     const fechaDocto = fechaObjetivo.replace(/-/g, '');
     const dryRun = opciones.dryRun === true || String(process.env.COSTOS_DRY_RUN || '').toLowerCase() === 'true';
@@ -407,15 +490,29 @@ async function ajustarCostos(opciones = {}) {
     console.log('==========================================');
     console.log('💰 AJUSTE DE COSTOS / ACUMULACIÓN');
     console.log(`   Fecha=${fechaObjetivo} | Entorno escritura=${ENTORNO} | Conector=253797`);
-    if (dryRun) console.log('   🧪 DRY-RUN: no se envía nada a Siesa.');
+    if (dryRun) console.log('   🧪 DRY-RUN: no se envía nada a Siesa ni se escribe en Supabase.');
     console.log('==========================================');
 
+    // Resultado de la parte de kits (salidas de componentes).
+    const kitsRes = {
+        definidos: 0, sinDefinir: 0,
+        omitidos: [],            // kits definidos sin costo o con definición inválida (no se ajustan)
+        errores: [],             // lecturas/guardados que bloquearon kits (texto)
+        ambiguos: [],            // CSA con resultado desconocido (nunca se reenvían)
+        erroresGuardado: [],     // fallos al persistir en sps_kits_salidas
+        pendientesVencidas: [],  // CSA pendientes más viejas que la ventana de reintento (acción manual)
+        erroresSiesa: [],        // CSA rechazadas por Siesa
+        sinFilaInventario: [],   // componentes sin fila de inventario (stock desconocido, no se topan)
+        pendientes: [],          // componentes que NO salieron por falta de stock (solo reporte; no pone el job en rojo)
+        salidas: { ok: 0, error: 0, ambiguo: 0, sinStock: 0 }
+    };
+
     // 1. Ítems del día que necesitan ajuste.
-    const filasItems = await consultar(URL_ITEMS, 'Items del día');
+    const filasItems = await d.consultar(URL_ITEMS, 'Items del día');
     if (filasItems.length === 0) {
         console.warn('⚠️ La query no devolvió NINGÚN registro.');
         console.warn('   Ojo: lee las tablas vivas del POS (t9820/t9830), que solo conservan el día en curso.');
-        console.warn('   Si el POS ya cerró el día (corrida de medianoche), hay que volver a correrlo antes: 9:13pm (cron 13 2 * * *).');
+        console.warn('   Si el POS ya cerró el día, hay que correr el job más temprano (está programado a las 9:50pm).');
     }
 
     const clasificados = clasificar(filasItems, fechaObjetivo);
@@ -427,11 +524,11 @@ async function ajustarCostos(opciones = {}) {
     // termina en rojo, pero los ítems con costo 0 se ajustan igual: las tablas vivas del
     // POS se vacían al cierre y mañana ya no se podrían recuperar.
     let errorInventario = null;
+    let inventario = null;   // también se usa para topar la salida de componentes con el stock disponible
     if (ajustes.some((a) => a.esKit)) {
         console.log('\n📦 Consultando inventario disponible de los Kits...');
-        let inventario = null;
         try {
-            inventario = mapaDeInventario(await consultarPaginado(URL_INVENTARIO, 'Inventario'));
+            inventario = mapaDeInventario(await d.consultarPaginado(URL_INVENTARIO, 'Inventario'));
         } catch (error) {
             errorInventario = error.message;
             console.error(`❌ No se pudo leer el inventario: ${errorInventario}. Los Kits NO se ajustan hoy.`);
@@ -439,7 +536,7 @@ async function ajustarCostos(opciones = {}) {
         if (inventario) {
             const totalKits = ajustes.filter((a) => a.esKit).length;
             const kits = aplicarInventarioKits(ajustes, inventario);
-            const sinRegistro = kits.descartes.filter((d) => d.razon.startsWith('Kit sin registro')).length;
+            const sinRegistro = kits.descartes.filter((x) => x.razon.startsWith('Kit sin registro')).length;
             if (sinRegistro > 0 && sinRegistro === totalKits) {
                 console.warn(`⚠️ NINGUNO de los ${totalKits} Kit(s) apareció en el inventario. Probable diferencia de formato`);
                 console.warn('   de ítem/bodega entre merkahorro_consultas_diarias_costo y merkahorro_consulta_inventario.');
@@ -458,20 +555,136 @@ async function ajustarCostos(opciones = {}) {
         }
     }
 
-    if (ajustes.length === 0) {
-        console.log(`ℹ️ No hay ajustes para ${fechaObjetivo}.`);
-        if (descartes.length > 0) listarDescartes(descartes);
-        return { total: 0, ok: 0, fail: 0, ajustes: 0, descartes: descartes.length, errorInventario };
+    // 1c. Salidas de componentes ya guardadas: se leen SIEMPRE para reanudar las pendientes del día
+    // (aunque hoy no haya kits) y para calcular la ronda de las nuevas.
+    const desde = restarDias(fechaObjetivo, DIAS_REANUDAR_SALIDAS);
+    let reanudacion = { docs: [], cambios: [], enviables: [], vencidas: [], ambiguos: [] };
+    let errorSalidas = null;
+    try {
+        const guardadas = await io.cargarSalidas({ entorno: ENTORNO, desde, hasta: fechaObjetivo });
+        reanudacion = planificarReanudacionKits({
+            docs: guardadas.filter((x) => fechaCorta(x.fecha) <= fechaObjetivo), fecha: fechaObjetivo, desde, ahora: new Date()
+        });
+        if (!dryRun) {
+            for (const fila of reanudacion.cambios) await guardarConReintento(fila, io.guardarSalida, io.esperar);
+        }
+    } catch (error) {
+        const faltante = esTablaFaltante(error);
+        errorSalidas = faltante ? `la tabla ${TABLA_SALIDAS} no existe: aplicar la migración 012` : error.message;
+        reanudacion = { docs: [], cambios: [], enviables: [], vencidas: [], ambiguos: [] };
+    }
+    kitsRes.ambiguos.push(...reanudacion.ambiguos);
+    kitsRes.pendientesVencidas.push(...reanudacion.vencidas);
+    reanudacion.ambiguos.forEach((a) => console.error(`🚨 ${etiquetaSalida(a)} está AMBIGUO: no se reenvía. Verificar en Siesa si el documento existe.`));
+    reanudacion.vencidas.forEach((p) => console.error(`🚨 ${etiquetaSalida(p)} del ${p.fecha} sigue ${p.estado} y ya salió de la ventana de ${DIAS_REANUDAR_SALIDAS} día(s): no se reenvía solo, requiere acción manual.`));
+
+    // 1d. Definiciones de kits (Supabase). Sin poder leerlas o guardar el estado de las salidas NO se
+    // ajusta ningún kit: la entrada sin su salida de componentes dejaría el inventario descuadrado.
+    const bloquearKits = (razon) => {
+        console.error(`❌ ${razon}. Los Kits NO se ajustan hoy.`);
+        ajustes.filter((a) => a.esKit).forEach((a) => descartes.push({ ...a, razon }));
+        ajustes = ajustes.filter((a) => !a.esKit);
+        kitsRes.errores.push(razon);
+    };
+    let kitsMapa = new Map();
+    if (ajustes.some((a) => a.esKit)) {
+        if (errorSalidas) {
+            bloquearKits(`no se pudo leer el estado de las salidas de kits: ${errorSalidas}`);
+        } else {
+            try {
+                const definiciones = await io.cargarKits();
+                kitsMapa = normalizarKits(definiciones.kits, definiciones.componentes);
+                console.log(`🧩 Kits definidos y activos en Supabase: ${kitsMapa.size}.`);
+            } catch (error) {
+                bloquearKits(`no se pudo leer la definición de kits: ${error.message}`);
+            }
+        }
+    } else if (errorSalidas) {
+        console.warn(`⚠️ No se pudo leer el estado de las salidas de kits (${errorSalidas}); hoy no hay kits que ajustar.`);
     }
 
     // 2. Costos por instalación.
-    console.log('\n🔍 Consultando costos promedio por instalación...');
-    const costos = mapaDeCostos(await consultarPaginado(URL_COSTOS, 'Costos'));
+    let costos = new Map();
+    if (ajustes.length > 0) {
+        console.log('\n🔍 Consultando costos promedio por instalación...');
+        costos = mapaDeCostos(await d.consultarPaginado(URL_COSTOS, 'Costos'));
+    }
+
+    // 2b. Kits definidos: costo propio o costo inicial; sin ninguno se omite (no se usa $1 ni otra sede).
+    const clasifKits = clasificarKitsEntrada(ajustes, kitsMapa, (item, co) => costoPropioFlexible(item, costos, co));
+    if (clasifKits.omitidos.length > 0) {
+        const fuera = new Set(clasifKits.omitidos.map(claveAjuste));
+        ajustes = ajustes.filter((a) => !fuera.has(claveAjuste(a)));
+        descartes.push(...clasifKits.omitidos);
+        kitsRes.omitidos = clasifKits.omitidos;
+    }
+    kitsRes.definidos = clasifKits.definidos.length;
+    kitsRes.sinDefinir = clasifKits.sinDefinir.length;
+    if (clasifKits.sinDefinir.length > 0) {
+        console.warn(`⚠️ ${clasifKits.sinDefinir.length} Kit(s) NO están definidos en carnes_kits: se ajustan solo con entrada, sin salida de componentes:`);
+        clasifKits.sinDefinir.forEach((k) => console.warn(`   · Item ${k.item} | Bodega ${k.bodega} | ${k.descripcion}`));
+    }
     ajustes.forEach((a) => {
+        if (a.kit) return;   // ya tiene el costo del kit definido
         const { costo, origen } = resolverCosto(a.item, costos, a.co);
         a.costo = costo;
         a.origenCosto = origen;
     });
+
+    // 2c. Plan de salidas de componentes (una fila por CO + bodega). Se guarda ANTES de enviar la entrada;
+    // si no se puede guardar, esos kits no se ajustan (entrada y salida van juntas o no van).
+    const costoComponente = (item, co) => {
+        const r = costoPropioFlexible(item, costos, co);
+        return r ? r.costo : 0;   // sin costo propio: 0, como el CSA del chicharrón (Siesa valoriza con su promedio)
+    };
+    // Stock disponible del componente en la bodega (SIESA no permite dejarlo en negativo):
+    // sin fila de inventario -> 0; varias filas con valores distintos -> el mínimo (se avisa una vez).
+    const avisadosStock = new Set();
+    const disponibleComponente = (item, bodega) => {
+        const valores = inventario ? inventario.get(claveInventario(item, bodega)) : null;
+        if (!valores || valores.length === 0) {
+            // Sin fila de inventario (p. ej. página faltante de la consulta): stock DESCONOCIDO, no 0. No se topa; se envía
+            // lo requerido y la red de seguridad (Faltante Inv.) lo reduce si Siesa lo rechaza. Se reporta aparte.
+            const clave = claveInventario(item, bodega);
+            if (!avisadosStock.has(clave)) {
+                avisadosStock.add(clave);
+                kitsRes.sinFilaInventario.push({ bodega, item: claveItem(item) });
+                console.warn(`   ⚠️ Componente ${item} bodega ${bodega}: sin fila en el inventario (stock desconocido). Se envía lo requerido y Siesa lo reducirá si falta.`);
+            }
+            return null;
+        }
+        const min = Math.min(...valores);
+        const clave = claveInventario(item, bodega);
+        if (new Set(valores).size > 1 && !avisadosStock.has(clave)) {
+            avisadosStock.add(clave);
+            console.warn(`   ⚠️ Componente ${item} bodega ${bodega}: ${valores.length} filas de inventario con disponibles distintos (${[...new Set(valores)].join(', ')}). Se usa el mínimo: ${min}.`);
+        }
+        return Math.max(0, min);
+    };
+    let filasNuevas = [];
+    const ajustesKit = ajustes.filter((a) => a.kit);
+    if (ajustesKit.length > 0) {
+        const plan = planificarSalidasKits({
+            ajustesKit, fecha: fechaObjetivo, entorno: ENTORNO, previos: reanudacion.docs, costoComponente, disponibleComponente
+        });
+        filasNuevas = plan.filas;
+        plan.sinLineas.forEach((g) => console.warn(`   ℹ️ Kit(s) de CO ${g.co} bodega ${g.bodega} sin componentes por descontar: solo entrada.`));
+        if (!dryRun && filasNuevas.length > 0) {
+            try {
+                await io.insertarPlan(filasNuevas);
+            } catch (error) {
+                const clavesPlan = new Set(filasNuevas.map((f) => `${f.co}|${f.bodega}`));
+                const sinPlan = ajustesKit.filter((a) => clavesPlan.has(`${normalizarCo(a.co)}|${a.bodega}`));
+                const razon = `no se pudo guardar el plan de salidas: ${error.message}`;
+                console.error(`❌ ${razon}. Esos Kits NO se ajustan hoy.`);
+                kitsRes.errores.push(razon);
+                const fuera = new Set(sinPlan.map(claveAjuste));
+                sinPlan.forEach((a) => descartes.push({ ...a, razon }));
+                ajustes = ajustes.filter((a) => !fuera.has(claveAjuste(a)));
+                filasNuevas = [];
+            }
+        }
+    }
 
     // 3. Listado de lo que se va a ajustar.
     console.log('\n==========================================');
@@ -489,22 +702,158 @@ async function ajustarCostos(opciones = {}) {
         console.log('   Conviene agregar su tipo_inv_serv al CASE de merkahorro_consultas_diarias_costo.');
     }
     if (descartes.length > 0) listarDescartes(descartes);
-
-    const documentos = armarPayloads(ajustes, fechaDocto);
-    console.log(`\n🚚 ${documentos.length} documento(s) a enviar (uno por bodega).`);
-
-    if (dryRun) {
-        console.log('\n🧪 DRY-RUN — payload del primer documento:');
-        console.log(JSON.stringify(documentos[0].payload, null, 2));
-        return { total: 0, ok: 0, fail: 0, ajustes: ajustes.length, descartes: descartes.length, dryRun: true, errorInventario };
+    if (ajustes.length === 0) console.log(`ℹ️ No hay ajustes para ${fechaObjetivo}.`);
+    if (filasNuevas.length > 0) {
+        console.log(`\n🧩 SALIDAS DE COMPONENTES PLANIFICADAS (${filasNuevas.length}) — se envían tras el OK de la entrada de su bodega:`);
+        filasNuevas.forEach((f) => {
+            console.log(`  · ${etiquetaSalida(f)}: ${f.lineas.map((l) => `${l.item} ${l.cantidad} ${l.um}`).join(', ')}`);
+        });
     }
 
-    // 4. Envío a Siesa.
+    const documentos = armarPayloads(ajustes, fechaDocto);
+    if (documentos.length > 0) console.log(`\n🚚 ${documentos.length} documento(s) a enviar (uno por bodega).`);
+
+    const reintentos = reanudacion.enviables;
+    if (reintentos.length > 0) {
+        console.log(`\n🔁 ${reintentos.length} salida(s) de componentes pendiente(s) para reintentar (entrada ya confirmada; ventana de ${DIAS_REANUDAR_SALIDAS} día(s)).`);
+    }
+
+    const resultadoBase = () => ({
+        ajustes: ajustes.length,
+        descartes: descartes.length,
+        errorInventario,
+        kits: kitsRes
+    });
+    const calcularFallosKits = () => kitsRes.ambiguos.length + kitsRes.erroresGuardado.length + kitsRes.pendientesVencidas.length
+        + kitsRes.salidas.error + kitsRes.errores.length + kitsRes.omitidos.length;
+
+    if (dryRun) {
+        if (documentos.length > 0) {
+            console.log('\n🧪 DRY-RUN — payload del primer documento:');
+            console.log(JSON.stringify(documentos[0].payload, null, 2));
+        }
+        [...filasNuevas, ...reintentos].forEach((f) => {
+            console.log(`\n🧪 DRY-RUN — payload de ${etiquetaSalida(f)}:`);
+            console.log(f.payload ? JSON.stringify(f.payload, null, 2) : '   (sin stock de componentes: no se enviaría CSA)');
+        });
+        return { total: 0, ok: 0, fail: 0, ...resultadoBase(), dryRun: true, fallosKits: calcularFallosKits() };
+    }
+
+    // 4. Envío a Siesa: primero la entrada de la bodega; solo si queda OK sale su CSA de componentes.
     let ok = 0;
     let fail = 0;
     const errores = [];
+    let abortadaSalidas = false;
+
+    // Envía una salida (PLANNED|ERROR) con la máquina de estados compartida y registra el resultado.
+    // Registra el pendiente (requerido - enviado) de una fila cerrada (OK o SIN_STOCK). Solo reporte.
+    const registrarPendientes = (doc) => {
+        pendientesDeFila(doc).forEach((p) => kitsRes.pendientes.push(p));
+    };
+    const enviarFilaSalida = async (fila) => {
+        const r = await enviarSalida(fila, io, (m) => console.log(`   ${m}`));
+        const doc = r.doc;
+        // Los fallos de guardado y la corrida abortada se procesan SIEMPRE, también cuando la fila queda SIN_STOCK.
+        r.erroresGuardado.forEach((e) => kitsRes.erroresGuardado.push({ ...idSalida(doc), ...e }));
+        if (r.abortada) abortadaSalidas = true;
+        if (r.status === 'SIN_STOCK') {
+            kitsRes.salidas.sinStock++;
+            registrarPendientes(doc);
+            console.warn(`⚠️ ${etiquetaSalida(doc)}: sin stock de componentes (Siesa rechazó todas las líneas). Todo queda pendiente.`);
+            return;
+        }
+        if (r.status === 'OK') {
+            kitsRes.salidas.ok++;
+            registrarPendientes(doc);
+            console.log(`✅ ${etiquetaSalida(doc)}: ${doc.lineas.filter((l) => l.estado === 'ACTIVA').length} componente(s) enviados.`);
+        } else if (r.status === 'AMBIGUO') {
+            kitsRes.salidas.ambiguo++;
+            const motivo = doc.error || 'Siesa pudo aceptar el POST pero no se pudo guardar el resultado';
+            kitsRes.ambiguos.push({ ...idSalida(doc), error: motivo, previo: false });
+            console.error(`🚨 ${etiquetaSalida(doc)} resultado AMBIGUO: ${motivo}. NO se reenvía: verificar en Siesa si existe.`);
+        } else if (r.status === 'ERROR') {
+            kitsRes.salidas.error++;
+            kitsRes.erroresSiesa.push({ ...idSalida(doc), error: doc.error });
+            console.error(`❌ ${etiquetaSalida(doc)} rechazado por Siesa: ${doc.error}. Se reintenta en las próximas corridas (ventana de ${DIAS_REANUDAR_SALIDAS} día(s)); pasada la ventana queda reportado para acción manual.`);
+        }
+    };
+
+    // Después de enviar el ajuste de una bodega: confirma la entrada y envía su salida, o cierra el plan.
+    const resolverSalidasDeBodega = async (doc, resultado, filas) => {
+        const iso = new Date().toISOString();
+        if (!resultado.ok) {
+            const estado = resultado.ambiguo ? 'AMBIGUO' : 'CANCELADO';
+            const error = resultado.ambiguo
+                ? `AMBIGUO: resultado desconocido del ajuste del kit; verificar en Siesa si la entrada existe antes de enviar la salida. Detalle: ${String(resultado.mensaje).slice(0, 150)}`
+                : 'CANCELADO: Siesa rechazó el ajuste del kit; no hay entrada, no se descuentan componentes.';
+            for (const f of filas) {
+                try {
+                    await guardarConReintento({ ...f, status: estado, error, updated_at: iso }, io.guardarSalida, io.esperar);
+                } catch (e) {
+                    kitsRes.erroresGuardado.push({ ...idSalida(f), fase: estado, error: e.message });
+                }
+                if (resultado.ambiguo) {
+                    kitsRes.salidas.ambiguo++;
+                    kitsRes.ambiguos.push({ ...idSalida(f), error, previo: false });
+                    console.error(`🚨 [Bodega ${doc.bodega}] entrada del kit AMBIGUA: la salida de componentes NO se envía.`);
+                } else {
+                    console.warn(`   ⏭️ [Bodega ${doc.bodega}] entrada rechazada: la salida de componentes se cancela.`);
+                }
+            }
+            return;
+        }
+
+        const ajKit = doc.ajustes.filter((a) => a.kit);
+        const restanteBodega = new Map();   // los grupos de CO de una misma bodega comparten el tope de stock
+        for (const f of filas) {
+            const delGrupo = ajKit
+                .filter((a) => normalizarCo(a.co) === f.co)
+                .map((a) => ({ ...a, cantidad: cantidadFinalEnviada(doc, a) }));
+            const reconstruida = construirFilaSalida({
+                entorno: ENTORNO, fecha: fechaObjetivo, ronda: f.ronda, co: f.co, bodega: f.bodega, ajustesKit: delGrupo, costoComponente,
+                disponibleComponente: (item) => disponibleComponente(item, f.bodega), restante: restanteBodega
+            });
+            if (reconstruida && !reconstruida.payload) {
+                // Ningún componente tiene stock: no se envía CSA. Todo queda pendiente (solo reporte).
+                const sinStock = { ...reconstruida, status: 'SIN_STOCK', entrada_ok: true, intentos: f.intentos || 0, updated_at: iso };
+                try {
+                    await guardarConReintento(sinStock, io.guardarSalida, io.esperar);
+                } catch (e) {
+                    kitsRes.erroresGuardado.push({ ...idSalida(f), fase: 'SIN_STOCK', error: e.message });
+                    continue;
+                }
+                kitsRes.salidas.sinStock++;
+                registrarPendientes(sinStock);
+                console.warn(`⚠️ ${etiquetaSalida(f)}: ningún componente tiene stock disponible; no se envía CSA. Todo queda pendiente.`);
+                continue;
+            }
+            if (!reconstruida) {
+                try {
+                    await guardarConReintento({ ...f, status: 'CANCELADO', error: 'CANCELADO: sin componentes por descontar.', updated_at: iso }, io.guardarSalida, io.esperar);
+                } catch (e) {
+                    kitsRes.erroresGuardado.push({ ...idSalida(f), fase: 'CANCELADO', error: e.message });
+                }
+                continue;
+            }
+            const fila = { ...reconstruida, status: 'PLANNED', entrada_ok: true, intentos: f.intentos || 0, updated_at: iso };
+            try {
+                await guardarConReintento(fila, io.guardarSalida, io.esperar);
+            } catch (e) {
+                // Sin entrada_ok guardada la salida no se envía; la próxima corrida la marcará AMBIGUO.
+                kitsRes.erroresGuardado.push({ ...idSalida(f), fase: 'ENTRADA_OK', error: e.message });
+                console.error(`🚨 ${etiquetaSalida(f)}: no se pudo confirmar la entrada en ${TABLA_SALIDAS} (${e.message}). La salida NO se envía.`);
+                continue;
+            }
+            if (abortadaSalidas) {
+                console.warn(`   ⏭️ ${etiquetaSalida(f)}: corrida de salidas abortada, se reintenta en la próxima.`);
+                continue;
+            }
+            await enviarFilaSalida(fila);
+        }
+    };
+
     for (const doc of documentos) {
-        const resultado = await enviarDocumento(doc);
+        const resultado = await d.enviarDocumento(doc);
         if (resultado.ok) {
             ok++;
             console.log(`✅ [Bodega ${doc.bodega}] ${doc.ajustes.length} ítem(s): ${resultado.mensaje}`);
@@ -513,15 +862,39 @@ async function ajustarCostos(opciones = {}) {
             errores.push({ bodega: doc.bodega, detalle: resultado.mensaje });
             console.error(`❌ [Bodega ${doc.bodega}] ${resultado.mensaje}`);
         }
+        const filasBodega = filasNuevas.filter((f) => f.bodega === doc.bodega);
+        if (filasBodega.length > 0) await resolverSalidasDeBodega(doc, resultado, filasBodega);
     }
 
+    // 4b. Reintento de salidas pendientes dentro de la ventana, también de días previos (entrada confirmada en una corrida anterior).
+    for (const fila of reintentos) {
+        if (abortadaSalidas) {
+            console.warn(`   ⏭️ ${etiquetaSalida(fila)}: corrida de salidas abortada, queda pendiente.`);
+            continue;
+        }
+        console.log(`🔁 Reintentando ${etiquetaSalida(fila)} (estado ${fila.status}).`);
+        await enviarFilaSalida(fila);
+    }
+    if (abortadaSalidas) kitsRes.errores.push('corrida de salidas abortada por un fallo al guardar en Supabase');
+
+    const fallosKits = calcularFallosKits();
     console.log('\n==========================================');
     console.log('📊 RESUMEN');
     console.log('==========================================');
     console.log(`Ajustes=${ajustes.length} | Documentos=${documentos.length} | ✅ OK=${ok} | ❌ Fallidos=${fail} | Descartados=${descartes.length}`);
+    console.log(`Kits: definidos=${kitsRes.definidos} | sin definir=${kitsRes.sinDefinir} | omitidos=${kitsRes.omitidos.length} | salidas ✅ OK=${kitsRes.salidas.ok} ⚠️ SIN_STOCK=${kitsRes.salidas.sinStock} ❌ ERROR=${kitsRes.salidas.error} 🚨 AMBIGUO=${kitsRes.salidas.ambiguo} | pendientes vencidas=${kitsRes.pendientesVencidas.length}`);
+    kitsRes.omitidos.forEach((k) => console.log(`   ⚠️ Kit omitido: Item ${k.item} | Bodega ${k.bodega} — ${k.razon}`));
+    imprimirPendientes(kitsRes.pendientes);
+    if (kitsRes.sinFilaInventario.length > 0) {
+        console.log(`ℹ️ Componentes SIN fila de inventario (stock desconocido, sin tope): ${kitsRes.sinFilaInventario.map((x) => `${x.item}@${x.bodega}`).join(', ')}`);
+    }
     console.log('==========================================\n');
 
-    return { total: documentos.length, ok, fail, ajustes: ajustes.length, descartes: descartes.length, errores, errorInventario };
+    return { total: documentos.length, ok, fail, ...resultadoBase(), errores, fallosKits };
 }
 
-module.exports = { ajustarCostos, mapaDeInventario, aplicarInventarioKits };
+module.exports = {
+    ajustarCostos, mapaDeInventario, aplicarInventarioKits,
+    // Exportadas para pruebas
+    clasificar, mapaDeCostos, costoPropio, costoPropioFlexible, resolverCosto, armarPayloads, cantidadFinalEnviada
+};
