@@ -415,7 +415,7 @@ async function ajustarCostos(opciones = {}) {
     if (filasItems.length === 0) {
         console.warn('⚠️ La query no devolvió NINGÚN registro.');
         console.warn('   Ojo: lee las tablas vivas del POS (t9820/t9830), que solo conservan el día en curso.');
-        console.warn('   Si el POS ya cerró el día (corrida de medianoche), hay que volver a correrlo antes: 9:13pm ('13 2 * * *').');
+        console.warn('   Si el POS ya cerró el día (corrida de medianoche), hay que volver a correrlo antes: 9:13pm (cron 13 2 * * *).');
     }
 
     const clasificados = clasificar(filasItems, fechaObjetivo);
